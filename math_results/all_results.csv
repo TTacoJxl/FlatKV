@@ -1,0 +1,2 @@
+Dataset,Accuracy,Avg_Output_Tokens,Avg_Prefill_Tokens,Avg_Total_Tokens,Total_Samples,Min_Output_Tokens,Max_Output_Tokens
+./math_evaluation/math_outputs.jsonl,88.6,3725.58,121.76,3847.34,500,85,16312

@@ -1,0 +1,17 @@
+{
+    "num_samples": 30,
+    "num_scores": 30,
+    "timeout_samples": 0,
+    "empty_samples": 0,
+    "acc": 50.0,
+    "avg_output_tokens": 12397.9,
+    "total_samples": 30,
+    "min_output_tokens": 2298,
+    "max_output_tokens": 32640,
+    "avg_prefill_tokens": 156.36666666666667,
+    "min_prefill_tokens": 95,
+    "max_prefill_tokens": 427,
+    "avg_total_tokens": 12554.266666666666,
+    "min_total_tokens": 2483,
+    "max_total_tokens": 32768
+}
