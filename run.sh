@@ -1,0 +1,75 @@
+#!/bin/bash
+
+#arc_easy,arc_challenge,winogrande,piqa,hellaswag,boolq
+export XDG_CACHE_HOME='mnt/jxl/data/cache'
+export HF_ENDPOINT='https://hf-mirror.com'
+
+# for Qwen2.5-3B model:
+# ../../../data/model/qwen2.5-3b  or  Qwen/Qwen2.5-3B
+
+#../../public_models/llama2-7b   ../../public_models/Llama-3-8B  0.62  0.91     0.61   0.89      ../../../mnt2/public_models/DeepSeek-R1-Distill-Llama-8B
+
+# for Llama models:
+python main.py \
+    --block_size 128 \
+    --max_rotation_step 256 \
+    --epochs 0 \
+    --wbits 4 \
+    --abits 4 \
+    --model ../../public_models/Llama-3-8B \
+    --lwc \
+    --alpha 0.6 \
+    --lac 0.9 \
+    --swc 0.8 \
+    --eval_ppl \
+    --task arc_easy \
+
+# arc_easy,arc_challenge,winogrande,lambada_openai,hellaswag,boolq,piqa
+
+
+# python main.py \
+#     --block_size 128 \
+#     --max_rotation_step 256 \
+#     --epochs 20 \
+#     --wbits 4 \
+#     --abits 4 \
+#     --model ../../public_models/llama2-7b  \
+#     --lwc \
+#     --alpha 0.5 \
+#     --smooth \
+#     --lac 0.9 \
+#     --eval_ppl \
+#     --task arc_easy,arc_challenge,winogrande,hellaswag,boolq \
+
+# arc_easy,arc_challenge,winogrande,hellaswag,boolq
+
+# Qwen2.5-3B
+# python main.py \
+#     --block_size 128 \
+#     --max_rotation_step 256 \
+#     --epochs 0 \
+#     --wbits 4 \
+#     --abits 4 \
+#     --model Qwen/Qwen2.5-3B \
+#     --lwc \
+#     --alpha 0.6 \
+#     --smooth \
+#     --lac 0.9 \
+#     --swc 0.8 \
+#     --eval_ppl \
+#     --task arc_easy,winogrande,hellaswag,boolq \
+
+
+# python main.py \
+#     --block_size 128 \
+#     --max_rotation_step 256 \
+#     --epochs 20 \
+#     --wbits 4 \
+#     --abits 4 \
+#     --model meta-llama/Llama-2-7b-hf \
+#     --lwc \
+#     --alpha 0.5 \
+#     --smooth \
+#     --lac 0.9 \
+#     --eval_ppl \
+#     --task arc_easy,arc_challenge,hellaswag,winogrande,boolq
