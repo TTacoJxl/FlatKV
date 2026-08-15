@@ -220,55 +220,55 @@ def evaluate(lm, args, logger):
 
         assert 0
 
-    if args.eval_ppl:
-        # for dataset in ["wikitext2", "ptb", "c4","ptb-new",'c4-new']:
-        # for dataset in ["wikitext2", 'c4']:
-        for dataset in ["wikitext2", 'c4-new']:
-            cache_testloader = f'{args.cache_dir}/testloader_{args.model_family}_{dataset}_all.cache'
-            if os.path.exists(cache_testloader):
-                testloader = torch.load(cache_testloader, weights_only=False)
-                logger.info(f"load calibration from {cache_testloader}")
-            else:
-                dataloader, testloader = get_loaders(
-                    dataset,
-                    seed=args.seed,
-                    model=args.model,
-                    seqlen=lm.seqlen,
-                )
-                torch.save(testloader, cache_testloader)
-            if "c4" in dataset:
-                testenc = testloader
-            else:
-                testenc = testloader.input_ids
+    # if args.eval_ppl:
+    #     # for dataset in ["wikitext2", "ptb", "c4","ptb-new",'c4-new']:
+    #     # for dataset in ["wikitext2", 'c4']:
+    #     for dataset in ["wikitext2", 'c4-new']:
+    #         cache_testloader = f'{args.cache_dir}/testloader_{args.model_family}_{dataset}_all.cache'
+    #         if os.path.exists(cache_testloader):
+    #             testloader = torch.load(cache_testloader, weights_only=False)
+    #             logger.info(f"load calibration from {cache_testloader}")
+    #         else:
+    #             dataloader, testloader = get_loaders(
+    #                 dataset,
+    #                 seed=args.seed,
+    #                 model=args.model,
+    #                 seqlen=lm.seqlen,
+    #             )
+    #             torch.save(testloader, cache_testloader)
+    #         if "c4" in dataset:
+    #             testenc = testloader
+    #         else:
+    #             testenc = testloader.input_ids
 
-            nsamples = testenc.numel() // lm.seqlen
-            use_cache = lm.model.config.use_cache
-            lm.model.config.use_cache = False
-            lm.model.eval()
-            nlls = []
-            for i in tqdm(range(nsamples)):
-                batch = testenc[:, (i * lm.seqlen):((i + 1) * lm.seqlen)].to(
-                    lm.device)
-                outputs = lm.model.model(batch)
-                hidden_states = outputs[0]
-                logits = lm.model.lm_head(hidden_states)
-                shift_logits = logits[:, :-1, :]
-                shift_labels = testenc[:, (
-                    i * lm.seqlen):((i + 1) * lm.seqlen)][:, 1:].to(
-                        lm.model.lm_head.weight.device)
-                loss_fct = nn.CrossEntropyLoss()
-                loss = loss_fct(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1),
-                )
-                neg_log_likelihood = loss.float() * lm.seqlen
-                nlls.append(neg_log_likelihood)
-                if i == args.limit:
-                    break
-            ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * lm.seqlen))
-            logger.info(f'{dataset} : {ppl.item()}')
-            lm.model.config.use_cache = use_cache
-            results[dataset] = ppl.item()
+    #         nsamples = testenc.numel() // lm.seqlen
+    #         use_cache = lm.model.config.use_cache
+    #         lm.model.config.use_cache = False
+    #         lm.model.eval()
+    #         nlls = []
+    #         for i in tqdm(range(nsamples)):
+    #             batch = testenc[:, (i * lm.seqlen):((i + 1) * lm.seqlen)].to(
+    #                 lm.device)
+    #             outputs = lm.model.model(batch)
+    #             hidden_states = outputs[0]
+    #             logits = lm.model.lm_head(hidden_states)
+    #             shift_logits = logits[:, :-1, :]
+    #             shift_labels = testenc[:, (
+    #                 i * lm.seqlen):((i + 1) * lm.seqlen)][:, 1:].to(
+    #                     lm.model.lm_head.weight.device)
+    #             loss_fct = nn.CrossEntropyLoss()
+    #             loss = loss_fct(
+    #                 shift_logits.view(-1, shift_logits.size(-1)),
+    #                 shift_labels.view(-1),
+    #             )
+    #             neg_log_likelihood = loss.float() * lm.seqlen
+    #             nlls.append(neg_log_likelihood)
+    #             if i == args.limit:
+    #                 break
+    #         ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * lm.seqlen))
+    #         logger.info(f'{dataset} : {ppl.item()}')
+    #         lm.model.config.use_cache = use_cache
+    #         results[dataset] = ppl.item()
 
     if args.eval_mmlu:
         # eval quantized model on MMLU
@@ -301,7 +301,7 @@ def evaluate(lm, args, logger):
     #     "passage_count", "passage_retrieval_en", "passage_retrieval_zh", "lcc", "repobench-p"]
     datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
     for dataset in datasets:
-        data = load_dataset('/mnt/jxl/DuQuant-main/THUDM/LongBench',
+        data = load_dataset('./THUDM/LongBench',
                             f"{dataset}",
                             split='test',
                             trust_remote_code=True)
@@ -348,7 +348,7 @@ def evaluate(lm, args, logger):
     dataset = "aime25"
     datasets_root = "./datasets"
     save_path = "./math_evaluation/aime25_outputs"
-    device = "cude:0"
+    device = "cuda:0"
     score = run_math(model, tokenizer, dataset=dataset, datasets_root=datasets_root, save_path=save_path, device=device)
 
     if args.tasks != "":
@@ -585,7 +585,7 @@ def main():
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed(args.seed)
 
-    torch.cuda.set_device(7)
+    torch.cuda.set_device(0)
 
     if args.epochs > 0:
         assert args.lwc or args.let

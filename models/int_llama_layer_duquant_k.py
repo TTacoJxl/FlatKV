@@ -249,33 +249,52 @@ class QuantLlamaAttention(nn.Module):
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
 
-        attn_weights = self.qkt_matmul(query_states, key_states.transpose(
-            2, 3)) / math.sqrt(self.head_dim)
-
-        if attn_weights.size() != (bsz, self.num_heads, q_len, kv_seq_len):
-            raise ValueError(
-                f"Attention weights should be of size {(bsz, self.num_heads, q_len, kv_seq_len)}, but is"
-                f" {attn_weights.size()}")
-
         if attention_mask is not None:
-            attention_mask = attention_mask[:, :, :, : key_states.shape[-2]]   # for Llama-3.2-3B
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
-                raise ValueError(
-                    f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
-                )
-            attn_weights = attn_weights + attention_mask
-            attn_weights = torch.max(
-                attn_weights,
-                torch.tensor(torch.finfo(attn_weights.dtype).min))
+            # for Llama-3.2-3B: 裁剪到当前 kv 长度
+            attention_mask = attention_mask[:, :, :, : key_states.shape[-2]]
 
-        # upcast attention to fp32
-        attn_weights = nn.functional.softmax(attn_weights,
-                                             dim=-1,
-                                             dtype=torch.float32).to(
-                                                 query_states.dtype)
-        # attn_weights = self.pv_matmul.quant_x1(attn_weights)
-        # value_states = self.pv_matmul.quant_x2(value_states)
-        attn_output = self.pv_matmul(attn_weights, value_states)
+        # 使用 SDPA 计算注意力, 避免 eager 下 [bsz, num_heads, q_len, kv_seq_len]
+        # 的分数矩阵在长序列(prefill)时占用大量显存.
+        # 说明: 此处 softmax 之后的注意力概率 P 未做量化(quant_x1 已注释), pv_matmul
+        # 也是纯 torch.matmul, 因此 SDPA 与原 eager 实现数值等价, 不影响 KV 量化精度.
+        if not output_attentions:
+            # mask 为 None 且处于 prefill(q_len>1) 时, 用 is_causal 保证因果性
+            use_causal = attention_mask is None and q_len > 1
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                is_causal=use_causal,
+                scale=1.0 / math.sqrt(self.head_dim),
+            )
+        else:
+            # output_attentions 需要显式的注意力权重, 回退到 eager 实现
+            attn_weights = self.qkt_matmul(query_states, key_states.transpose(
+                2, 3)) / math.sqrt(self.head_dim)
+
+            if attn_weights.size() != (bsz, self.num_heads, q_len, kv_seq_len):
+                raise ValueError(
+                    f"Attention weights should be of size {(bsz, self.num_heads, q_len, kv_seq_len)}, but is"
+                    f" {attn_weights.size()}")
+
+            if attention_mask is not None:
+                if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
+                    raise ValueError(
+                        f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
+                    )
+                attn_weights = attn_weights + attention_mask
+                attn_weights = torch.max(
+                    attn_weights,
+                    torch.tensor(torch.finfo(attn_weights.dtype).min))
+
+            # upcast attention to fp32
+            attn_weights = nn.functional.softmax(attn_weights,
+                                                 dim=-1,
+                                                 dtype=torch.float32).to(
+                                                     query_states.dtype)
+            attn_output = self.pv_matmul(attn_weights, value_states)
 
         if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
             raise ValueError(

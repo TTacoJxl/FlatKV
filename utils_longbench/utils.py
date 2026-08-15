@@ -27,10 +27,10 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import StateDictType
 
 
 
-# DEV = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+DEV = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
 
-DEV = torch.device("cuda:7")
+# DEV = torch.device("cuda:7")
 
 
 def pt_fsdp_state_dict(model: torch.nn.Module):

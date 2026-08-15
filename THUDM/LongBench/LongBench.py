@@ -22,10 +22,10 @@ LongBench is a comprehensive benchmark for multilingual and multi-task purposes,
 
 _HOMEPAGE = "https://github.com/THUDM/LongBench"
 
-# _URL = r"https://huggingface.co/datasets/THUDM/LongBench/resolve/main/data.zip"
+_URL = "https://huggingface.co/datasets/THUDM/LongBench/resolve/main/data.zip"
 # _URL = {"data": "data.zip"}
 
-_URL = r"/mnt/jxl/DuQuant-main/THUDM/LongBench"
+# _URL = r"./THUDM/LongBench"
 
 task_list = [
     "narrativeqa", "qasper", "multifieldqa_en", "multifieldqa_zh", "hotpotqa",
@@ -66,8 +66,8 @@ class LongBench(datasets.GeneratorBasedBuilder):
         )
 
     def _split_generators(self, dl_manager):
-        # data_dir = dl_manager.download_and_extract(_URL)
-        data_dir = r"/mnt/jxl/DuQuant-main/THUDM/LongBench"
+        data_dir = dl_manager.download_and_extract(_URL)
+        # data_dir = r"./THUDM/LongBench"
         task_name = self.config.name
         return [
             datasets.SplitGenerator(

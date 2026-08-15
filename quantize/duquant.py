@@ -3,7 +3,7 @@ import torch.nn as nn
 # from models.int_llama_layer import QuantLlamaDecoderLayer
 # from models.int_llama_layer_du_postRoPE import QuantLlamaDecoderLayer
 # from models.int_llama_layer_rotatekv import QuantLlamaDecoderLayer
-# from models.int_llama_layer_duquant_k import QuantLlamaDecoderLayer  # duquant rotation for K
+from models.int_llama_layer_duquant_k import QuantLlamaDecoderLayer  # duquant rotation for K
 from models.int_mistral_layer import QuantMistralDecoderLayer
 # from models.int_Qwen2_layer import QuantQwenDecoderLayer
 from models.int_Qwen3_layer import QuantQwenDecoderLayer

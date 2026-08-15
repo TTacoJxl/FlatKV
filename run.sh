@@ -1,8 +1,8 @@
 #!/bin/bash
 
 #arc_easy,arc_challenge,winogrande,piqa,hellaswag,boolq
-export XDG_CACHE_HOME='mnt/jxl/data/cache'
-export HF_ENDPOINT='https://hf-mirror.com'
+# export XDG_CACHE_HOME='mnt/jxl/data/cache'
+# export HF_ENDPOINT='https://hf-mirror.com'
 
 # for Qwen2.5-3B model:
 # ../../../data/model/qwen2.5-3b  or  Qwen/Qwen2.5-3B
@@ -16,13 +16,14 @@ python main.py \
     --epochs 0 \
     --wbits 4 \
     --abits 4 \
-    --model ../../public_models/Llama-3-8B \
+    --model /data/work/run_codes/models/llama-3.1-8b-instruct \
     --lwc \
     --alpha 0.6 \
     --lac 0.9 \
     --swc 0.8 \
     --eval_ppl \
     --task arc_easy \
+    # --eval_batch_size 4 \
 
 # arc_easy,arc_challenge,winogrande,lambada_openai,hellaswag,boolq,piqa
 

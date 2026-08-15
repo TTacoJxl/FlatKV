@@ -1,0 +1,11 @@
+models/
+*.pt
+*.pth
+*.bin
+*.safetensors
+__pycache__/
+*.pyc
+wandb/
+outputs/
+results/
+.cache/
