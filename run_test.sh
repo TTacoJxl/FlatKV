@@ -10,7 +10,7 @@
 #../../public_models/llama2-7b   ../../public_models/Llama-3-8B  0.62  0.91     0.61   0.89      ../../../mnt2/public_models/DeepSeek-R1-Distill-Llama-8B
 
 # for Llama models:
-python main_revise.py \
+python main_batch.py \
     --block_size 128 \
     --max_rotation_step 256 \
     --epochs 0 \
@@ -23,10 +23,23 @@ python main_revise.py \
     --swc 0.8 \
     --eval_ppl \
     --task arc_easy \
-    --eval_batch_size 4 \
+    --eval_batch_size 8 \
+    # --eval_datasets qasper \
 
 # arc_easy,arc_challenge,winogrande,lambada_openai,hellaswag,boolq,piqa
 
+
+rsync -avz --progress \
+  koala:/data/work/run_codes/FlatKV/log \
+  /Users/lin/threed-code/haokunlin/my-pro/output/log_0816_bs/
+
+rsync -avz --progress \
+  koala:/data/work/run_codes/FlatKV/pred \
+  /Users/lin/threed-code/haokunlin/my-proj/output/pred_0816_bs/
+
+rsync -avz --progress \
+  koala:/data/work/run_codes/FlatKV/math_evaluation \
+  /Users/lin/threed-code/haokunlin/my-proj/output/math_evaluation_0816_bs/
 
 # python main.py \
 #     --block_size 128 \

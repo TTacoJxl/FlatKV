@@ -36,7 +36,7 @@ from utils_longbench.metrics import (
 import transformers
 
 
-from math_evaluation import run_math
+from math_evaluation_batch import run_math
 
 torch.backends.cudnn.benchmark = True
 
@@ -307,7 +307,9 @@ def evaluate(lm, args, logger):
         tokenizer = lm.tokenizer
     model_name = args.model.split('/')[-1]
     max_length = model2maxlen[model_name]
-    pred_dir_tag = f"{model_name}_{max_length}{args.pred_suffix}"
+    import datetime
+    time = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    pred_dir_tag = f"{model_name}_{max_length}_bs{args.eval_batch_size}_{time}"
 
     # all_tasks = args.long_bench_tasks.split(",")
     # datasets = ["qasper", "multifieldqa_en", "multifieldqa_zh", "hotpotqa", "2wikimqa", "musique", \
@@ -364,9 +366,12 @@ def evaluate(lm, args, logger):
     # eval math: gsm8k, math500, aime
     dataset = "aime25"
     datasets_root = "./datasets"
-    save_path = "./math_evaluation/aime25_outputs"
+    # 保存路径加上 batch/suffix 前缀方便区分不同配置的结果
+    save_path = f"./math_evaluation/{model_name}_{max_length}_{dataset}_outputs_bs{args.eval_batch_size}_{time}.jsonl"
     device = "cuda:0"
-    score = run_math(model, tokenizer, dataset=dataset, datasets_root=datasets_root, save_path=save_path, device=device)
+    score = run_math(model, tokenizer, dataset=dataset, datasets_root=datasets_root,
+                     save_path=save_path, device=device,
+                     batch_size=args.eval_batch_size)
 
     if args.tasks != "":
         import lm_eval

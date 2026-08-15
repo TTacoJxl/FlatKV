@@ -30,11 +30,15 @@ python main.py \
 
 rsync -avz --progress \
   koala:/data/work/run_codes/FlatKV/log \
-  /Users/lin/threed-code/haokunlin/my-proj/log_0816/
+  /Users/lin/threed-code/haokunlin/my-proj/output/log_0816/
 
 rsync -avz --progress \
   koala:/data/work/run_codes/FlatKV/pred \
-  /Users/lin/threed-code/haokunlin/my-proj/pred_0816/
+  /Users/lin/threed-code/haokunlin/my-proj/output/pred_0816/
+
+rsync -avz --progress \
+  koala:/data/work/run_codes/FlatKV/math_evaluation \
+  /Users/lin/threed-code/haokunlin/my-proj/output/math_evaluation_0816/
 
 # python main.py \
 #     --block_size 128 \
