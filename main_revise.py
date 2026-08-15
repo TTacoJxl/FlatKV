@@ -307,20 +307,23 @@ def evaluate(lm, args, logger):
         tokenizer = lm.tokenizer
     model_name = args.model.split('/')[-1]
     max_length = model2maxlen[model_name]
+    pred_dir_tag = f"{model_name}_{max_length}{args.pred_suffix}"
 
     # all_tasks = args.long_bench_tasks.split(",")
     # datasets = ["qasper", "multifieldqa_en", "multifieldqa_zh", "hotpotqa", "2wikimqa", "musique", \
     #     "dureader", "gov_report", "qmsum", "multi_news", "trec", "triviaqa", "samsum", "lsht", \
     #     "passage_count", "passage_retrieval_en", "passage_retrieval_zh", "lcc", "repobench-p"]
     datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
+    if args.eval_datasets:
+        datasets = [d.strip() for d in args.eval_datasets.split(",") if d.strip()]
     for dataset in datasets:
         data = load_dataset('./THUDM/LongBench',
                             f"{dataset}",
                             split='test',
                             trust_remote_code=True)
-        if not os.path.exists(f"pred/{model_name}_{max_length}"):
-            os.makedirs(f"pred/{model_name}_{max_length}")
-        out_path = f"pred/{model_name}_{max_length}/{dataset}.jsonl"
+        if not os.path.exists(f"pred/{pred_dir_tag}"):
+            os.makedirs(f"pred/{pred_dir_tag}")
+        out_path = f"pred/{pred_dir_tag}/{dataset}.jsonl"
 
         if os.path.exists(out_path):
             continue
@@ -334,7 +337,7 @@ def evaluate(lm, args, logger):
                 json.dump(pred, f, ensure_ascii=False)
                 f.write('\n')
 
-    path = f"pred/{model_name}_{max_length}/"
+    path = f"pred/{pred_dir_tag}/"
     all_files = os.listdir(path)
     scores = dict()
 
@@ -354,7 +357,7 @@ def evaluate(lm, args, logger):
                     lengths.append(data["length"])
         score = scorer(dataset, predictions, answers, all_classes)
         scores[dataset] = score
-    out_path = f"pred/{model_name}_{max_length}/result.json"
+    out_path = f"pred/{pred_dir_tag}/result.json"
     with open(out_path, "w") as f:
         json.dump(scores, f, ensure_ascii=False, indent=4)
 
@@ -440,6 +443,14 @@ def main():
                         type=int,
                         default=1,
                         help="batch size for longbench generation inference.")
+    parser.add_argument("--pred_suffix",
+                        type=str,
+                        default="",
+                        help="suffix appended to the pred output dir, e.g. _bs1 / _bs4, for A/B comparison.")
+    parser.add_argument("--eval_datasets",
+                        type=str,
+                        default="",
+                        help="comma-separated longbench datasets to run (empty = default full list). e.g. triviaqa")
     parser.add_argument("--seed",
                         type=int,
                         default=2,

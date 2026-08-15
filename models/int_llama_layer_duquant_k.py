@@ -127,6 +127,7 @@ class QuantLlamaAttention(nn.Module):
         self.is_eval1 = torch.tensor(0)
         self.is_eval2 = torch.tensor(0)
         self.key_mean = torch.tensor(1)
+        self._km_used_idx = []
 
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
         return tensor.view(bsz, seq_len, self.num_heads,
@@ -175,8 +176,36 @@ class QuantLlamaAttention(nn.Module):
         if self.layer_idx != 0 and self.layer_idx != 1:
 
             if key_states.shape[1] > 1:
-                self.key_mean = key_states[:, 4:, :].clone().mean(dim=-2)
-                key_states[:, 4:, :] = key_states[:, 4:, :] - self.key_mean.unsqueeze(1)
+                # prefill 阶段计算 key_mean(attention-sink: 跳过前 4 个 token).
+                # 为保证多 batch(left padding) 与 bs=1 结果一致, 必须排除 padding 位置:
+                # 对每个样本仅使用其"真实序列第 4 个 token 之后的真实 token"求均值.
+                # valid_pos[b]: 该样本每个位置是否为真实 token (True) 或 padding (False)
+                if attention_mask is not None:
+                    # HF 传入的 4D 加性 mask [bsz,1,q_len,kv_seq_len]; 取最后一个 query 行,
+                    # 能看到所有历史 key, padding 的 key 列为极大负值.
+                    neg_inf_half = torch.finfo(attention_mask.dtype).min / 2
+                    valid_pos = attention_mask[:, 0, -1, :key_states.shape[1]] > neg_inf_half
+                else:
+                    valid_pos = torch.ones(
+                        (bsz, key_states.shape[1]), dtype=torch.bool,
+                        device=key_states.device)
+
+                # 逐样本处理, 保证与 bs=1 逐条推理完全一致
+                key_mean = key_states.new_zeros((bsz, key_states.shape[-1]))
+                self._km_used_idx = []  # 记录每个样本参与去均值的位置, 供后续加回复用
+                for b in range(bsz):
+                    real_idx = torch.nonzero(valid_pos[b], as_tuple=False).squeeze(-1)
+                    if real_idx.numel() > 4:
+                        # 跳过该样本真实序列的前 4 个 token
+                        used_idx = real_idx[4:]
+                    else:
+                        used_idx = real_idx
+                    self._km_used_idx.append(used_idx)
+                    if used_idx.numel() > 0:
+                        km = key_states[b, used_idx, :].mean(dim=0)
+                        key_mean[b] = km
+                        key_states[b, used_idx, :] = key_states[b, used_idx, :] - km
+                self.key_mean = key_mean
             else:
                 key_states = key_states - self.key_mean.unsqueeze(1)
 
@@ -214,8 +243,12 @@ class QuantLlamaAttention(nn.Module):
         if self.layer_idx != 0 and self.layer_idx != 1:
             key_states = key_states.view(bsz, -1, self.num_key_value_heads * self.head_dim)
             if key_states.shape[-2] > 1:
-                key_states[:, 4:, :] = key_states[:, 4:, :] + self.key_mean.unsqueeze(1)
-            else:      
+                # prefill: 用与去均值时相同的 used_idx 逐样本加回, 与 bs=1 一致
+                for b in range(bsz):
+                    used_idx = self._km_used_idx[b]
+                    if used_idx.numel() > 0:
+                        key_states[b, used_idx, :] = key_states[b, used_idx, :] + self.key_mean[b]
+            else:
                 key_states = key_states + self.key_mean.unsqueeze(1)
 
 

@@ -89,6 +89,22 @@ def scorer(dataset, predictions, answers, all_classes):
     return round(100 * total_score / len(predictions), 2)
 
 
+def _build_prompt(tokenizer, json_obj, prompt_format, max_length):
+    """构造并按需在中间截断单条 prompt，返回处理后的字符串。"""
+    prompt = prompt_format.format(**json_obj)
+    # truncate to fit max_length (we suggest truncate in the middle, since the left and right side may contain crucial instructions)
+    tokenized_prompt = tokenizer(prompt,
+                                 truncation=False,
+                                 return_tensors="pt").input_ids[0]
+    if len(tokenized_prompt) > max_length:
+        half = int(max_length / 2)
+        prompt = tokenizer.decode(
+            tokenized_prompt[:half],
+            skip_special_tokens=True) + tokenizer.decode(
+                tokenized_prompt[-half:], skip_special_tokens=True)
+    return prompt
+
+
 @torch.no_grad()
 def get_pred(
     model,
@@ -100,60 +116,57 @@ def get_pred(
     dataset,
     device,
     model_name,
+    batch_size=1,
 ):
-    flag = 1
+    # 生成任务必须使用 left padding，否则 batch 内短序列生成会错位
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+
     preds = []
-    for json_obj in tqdm(data):
-        prompt = prompt_format.format(**json_obj)
-        # truncate to fit max_length (we suggest truncate in the middle, since the left and right side may contain crucial instructions)
-        tokenized_prompt = tokenizer(prompt,
-                                     truncation=False,
-                                     return_tensors="pt").input_ids[0]
-        # if "chatglm3" in model:
-        #     tokenized_prompt = tokenizer(prompt, truncation=False, return_tensors="pt", add_special_tokens=False).input_ids[0]
-        if len(tokenized_prompt) > max_length:
-            half = int(max_length / 2)
-            prompt = tokenizer.decode(
-                tokenized_prompt[:half],
-                skip_special_tokens=True) + tokenizer.decode(
-                    tokenized_prompt[-half:], skip_special_tokens=True)
-        # if dataset not in ["trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p"]: # chat models are better off without build prompts on these tasks
-        #     prompt = build_chat(tokenizer, prompt, model_name)
-        input = tokenizer(prompt, truncation=False,
-                          return_tensors="pt").to(device)
-        context_length = input.input_ids.shape[-1]
-        if (
-                dataset == "samsum"
-        ):  # prevent illegal output on samsum (model endlessly repeat "\nDialogue"), might be a prompting issue
-            output = model.generate(
-                **input,
-                max_new_tokens=max_gen,
-                num_beams=1,
-                do_sample=False,
-                temperature=1.0,
-                min_length=context_length + 1,
-                eos_token_id=[
-                    tokenizer.eos_token_id,
-                    tokenizer.encode("\n", add_special_tokens=False)[-1],
-                ],
-            )[0]
-        else:
-            output = model.generate(
-                **input,
-                max_new_tokens=max_gen,
-                num_beams=1,
-                do_sample=False,
-                temperature=1.0,
-            )[0]
-        pred = tokenizer.decode(output[context_length:],
-                                skip_special_tokens=True)
-        # pred = post_process(pred, model_name)
-        preds.append({
-            "pred": pred,
-            "answers": json_obj["answers"],
-            "all_classes": json_obj["all_classes"],
-            "length": json_obj["length"],
-        })
+    data = list(data)
+    for start in tqdm(range(0, len(data), batch_size)):
+        batch = data[start:start + batch_size]
+        prompts = [
+            _build_prompt(tokenizer, json_obj, prompt_format, max_length)
+            for json_obj in batch
+        ]
+        # 批量 tokenize + left padding
+        inputs = tokenizer(prompts,
+                           truncation=False,
+                           padding=True,
+                           return_tensors="pt").to(device)
+        context_length = inputs.input_ids.shape[-1]
+
+        gen_kwargs = dict(
+            max_new_tokens=max_gen,
+            num_beams=1,
+            do_sample=False,
+            temperature=1.0,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+        if dataset == "samsum":
+            # prevent illegal output on samsum (model endlessly repeat "\nDialogue")
+            gen_kwargs["min_length"] = context_length + 1
+            gen_kwargs["eos_token_id"] = [
+                tokenizer.eos_token_id,
+                tokenizer.encode("\n", add_special_tokens=False)[-1],
+            ]
+
+        outputs = model.generate(**inputs, **gen_kwargs)
+        # left padding 下所有样本的新生成 token 都在 context_length 之后
+        generated = outputs[:, context_length:]
+        batch_preds = tokenizer.batch_decode(generated,
+                                             skip_special_tokens=True)
+
+        for json_obj, pred in zip(batch, batch_preds):
+            # pred = post_process(pred, model_name)
+            preds.append({
+                "pred": pred,
+                "answers": json_obj["answers"],
+                "all_classes": json_obj["all_classes"],
+                "length": json_obj["length"],
+            })
     return preds
 
 
@@ -314,7 +327,8 @@ def evaluate(lm, args, logger):
         prompt_format = dataset2prompt[dataset]
         max_gen = dataset2maxlen[dataset]
         preds = get_pred(model, tokenizer, data, max_length, max_gen,
-                         prompt_format, dataset, utl.DEV, model_name)
+                         prompt_format, dataset, utl.DEV, model_name,
+                         batch_size=args.eval_batch_size)
         with open(out_path, "w", encoding="utf-8") as f:
             for pred in preds:
                 json.dump(pred, f, ensure_ascii=False)
@@ -422,6 +436,10 @@ def main():
                         type=int,
                         default=1,
                         help="batch size.")
+    parser.add_argument("--eval_batch_size",
+                        type=int,
+                        default=1,
+                        help="batch size for longbench generation inference.")
     parser.add_argument("--seed",
                         type=int,
                         default=2,

@@ -28,6 +28,14 @@ python main.py \
 # arc_easy,arc_challenge,winogrande,lambada_openai,hellaswag,boolq,piqa
 
 
+rsync -avz --progress \
+  koala:/data/work/run_codes/FlatKV/log \
+  /Users/lin/threed-code/haokunlin/my-proj/log_0816/
+
+rsync -avz --progress \
+  koala:/data/work/run_codes/FlatKV/pred \
+  /Users/lin/threed-code/haokunlin/my-proj/pred_0816/
+
 # python main.py \
 #     --block_size 128 \
 #     --max_rotation_step 256 \
