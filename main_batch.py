@@ -89,7 +89,37 @@ def scorer(dataset, predictions, answers, all_classes):
     return round(100 * total_score / len(predictions), 2)
 
 
-def _build_prompt(tokenizer, json_obj, prompt_format, max_length):
+# LongBench 中不需要套对话模板的任务：few-shot 任务(trec/triviaqa/samsum/lsht)
+# 依赖 prompt 内示例补全，代码补全(lcc/repobench-p)本身就是续写，套模板反而降分。
+_NO_CHAT_TEMPLATE_DATASETS = {
+    "trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p",
+}
+
+
+def build_chat(prompt, model_name, dataset):
+    """按模型对话模板包装 prompt。
+
+    Llama-3 / Llama-3.1 Instruct 模型必须套 chat template，否则会把 prompt
+    当普通文本续写(自问自答、无限重复)，导致 zero-shot QA 任务(qasper/
+    multifieldqa/hotpotqa/2wikimqa 等)得分严重偏低。
+    few-shot / 代码补全任务不套模板。
+    """
+    if dataset in _NO_CHAT_TEMPLATE_DATASETS:
+        return prompt
+    name = model_name.lower()
+    if "llama-3" in name or "llama3" in name or "llama-3.1" in name:
+        return (
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+            f"{prompt}<|eot_id|>"
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
+    if "llama-2" in name or "llama2" in name:
+        return f"[INST]{prompt}[/INST]"
+    return prompt
+
+
+def _build_prompt(tokenizer, json_obj, prompt_format, max_length, model_name,
+                  dataset):
     """构造并按需在中间截断单条 prompt，返回处理后的字符串。"""
     prompt = prompt_format.format(**json_obj)
     # truncate to fit max_length (we suggest truncate in the middle, since the left and right side may contain crucial instructions)
@@ -102,6 +132,8 @@ def _build_prompt(tokenizer, json_obj, prompt_format, max_length):
             tokenized_prompt[:half],
             skip_special_tokens=True) + tokenizer.decode(
                 tokenized_prompt[-half:], skip_special_tokens=True)
+    # 截断完成后再套对话模板，避免特殊 token 被算进长度或被截断破坏
+    prompt = build_chat(prompt, model_name, dataset)
     return prompt
 
 
@@ -128,7 +160,8 @@ def get_pred(
     for start in tqdm(range(0, len(data), batch_size)):
         batch = data[start:start + batch_size]
         prompts = [
-            _build_prompt(tokenizer, json_obj, prompt_format, max_length)
+            _build_prompt(tokenizer, json_obj, prompt_format, max_length,
+                          model_name, dataset)
             for json_obj in batch
         ]
         # 批量 tokenize + left padding
@@ -138,18 +171,30 @@ def get_pred(
                            return_tensors="pt").to(device)
         context_length = inputs.input_ids.shape[-1]
 
+        # Llama-3.1 Instruct 用 <|eot_id|> 结束对话，必须把它加入 eos，
+        # 否则即便套了 chat template 模型也不会在回答结束处停止。
+        eos_token_id = [tokenizer.eos_token_id]
+        _name = model_name.lower()
+        if "llama-3" in _name or "llama3" in _name:
+            try:
+                eot_id = tokenizer.convert_tokens_to_ids("<|eot_id|>")
+                if eot_id is not None and eot_id >= 0:
+                    eos_token_id.append(eot_id)
+            except Exception:
+                pass
+
         gen_kwargs = dict(
             max_new_tokens=max_gen,
             num_beams=1,
             do_sample=False,
             temperature=1.0,
             pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=eos_token_id,
         )
         if dataset == "samsum":
             # prevent illegal output on samsum (model endlessly repeat "\nDialogue")
             gen_kwargs["min_length"] = context_length + 1
-            gen_kwargs["eos_token_id"] = [
-                tokenizer.eos_token_id,
+            gen_kwargs["eos_token_id"] = eos_token_id + [
                 tokenizer.encode("\n", add_special_tokens=False)[-1],
             ]
 
@@ -315,7 +360,8 @@ def evaluate(lm, args, logger):
     # datasets = ["qasper", "multifieldqa_en", "multifieldqa_zh", "hotpotqa", "2wikimqa", "musique", \
     #     "dureader", "gov_report", "qmsum", "multi_news", "trec", "triviaqa", "samsum", "lsht", \
     #     "passage_count", "passage_retrieval_en", "passage_retrieval_zh", "lcc", "repobench-p"]
-    datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
+    # datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
+    datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa"]
     if args.eval_datasets:
         datasets = [d.strip() for d in args.eval_datasets.split(",") if d.strip()]
     for dataset in datasets:

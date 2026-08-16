@@ -1,0 +1,12 @@
+{
+    "qasper": 13.59,
+    "multifieldqa_en": 26.0,
+    "hotpotqa": 15.83,
+    "2wikimqa": 15.12,
+    "gov_report": 31.24,
+    "trec": 73.0,
+    "triviaqa": 91.85,
+    "samsum": 43.27,
+    "lcc": 59.85,
+    "repobench-p": 54.12
+}

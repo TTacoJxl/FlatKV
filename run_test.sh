@@ -23,7 +23,7 @@ python main_batch.py \
     --swc 0.8 \
     --eval_ppl \
     --task arc_easy \
-    --eval_batch_size 8 \
+    --eval_batch_size 4 \
     # --eval_datasets qasper \
 
 # arc_easy,arc_challenge,winogrande,lambada_openai,hellaswag,boolq,piqa
