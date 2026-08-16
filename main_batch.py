@@ -91,20 +91,43 @@ def scorer(dataset, predictions, answers, all_classes):
 
 # LongBench 中不需要套对话模板的任务：few-shot 任务(trec/triviaqa/samsum/lsht)
 # 依赖 prompt 内示例补全，代码补全(lcc/repobench-p)本身就是续写，套模板反而降分。
+# 注意：multi_news 是 zero-shot 指令式摘要任务(和 qasper/multifieldqa/hotpotqa/2wikimqa 同类)，
+# 必须套 chat template，否则 Llama-3 Instruct 会把 prompt 当普通文本续写导致得分很低。
 _NO_CHAT_TEMPLATE_DATASETS = {
     "trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p",
 }
 
 
-def build_chat(prompt, model_name, dataset):
+def is_instruct_model(tokenizer, model_name):
+    """判断当前模型是否为 instruct/chat 微调模型。
+
+    最可靠的信号是 tokenizer 是否带 chat_template：
+    - base 预训练模型(如 Meta-Llama-3-8B)没有 chat_template，套对话模板反而
+      会退化成纯文本续写(自问自答、无限重复)，QA 任务得分崩掉；
+    - instruct/chat 模型(如 Llama-3.1-8B-Instruct)才带 chat_template。
+    若 tokenizer 信息不可用，退化为按模型名兜底判断。
+    """
+    if tokenizer is not None:
+        if getattr(tokenizer, "chat_template", None):
+            return True
+        # 有明确 chat_template 属性且为空 -> base 模型
+        if hasattr(tokenizer, "chat_template"):
+            return False
+    name = (model_name or "").lower()
+    return "instruct" in name or "chat" in name or "-it" in name
+
+
+def build_chat(prompt, model_name, dataset, tokenizer=None):
     """按模型对话模板包装 prompt。
 
-    Llama-3 / Llama-3.1 Instruct 模型必须套 chat template，否则会把 prompt
-    当普通文本续写(自问自答、无限重复)，导致 zero-shot QA 任务(qasper/
-    multifieldqa/hotpotqa/2wikimqa 等)得分严重偏低。
-    few-shot / 代码补全任务不套模板。
+    仅当 (1) 模型是 instruct/chat 模型 且 (2) 任务需要套模板时才包装。
+    - base 模型(无 chat_template)不套模板，否则会把 prompt 当普通文本续写
+      (自问自答、无限重复)，导致 zero-shot QA 任务得分严重偏低；
+    - few-shot / 代码补全任务即使是 instruct 模型也不套模板。
     """
     if dataset in _NO_CHAT_TEMPLATE_DATASETS:
+        return prompt
+    if not is_instruct_model(tokenizer, model_name):
         return prompt
     name = model_name.lower()
     if "llama-3" in name or "llama3" in name or "llama-3.1" in name:
@@ -133,7 +156,7 @@ def _build_prompt(tokenizer, json_obj, prompt_format, max_length, model_name,
             skip_special_tokens=True) + tokenizer.decode(
                 tokenized_prompt[-half:], skip_special_tokens=True)
     # 截断完成后再套对话模板，避免特殊 token 被算进长度或被截断破坏
-    prompt = build_chat(prompt, model_name, dataset)
+    prompt = build_chat(prompt, model_name, dataset, tokenizer)
     return prompt
 
 
@@ -171,11 +194,14 @@ def get_pred(
                            return_tensors="pt").to(device)
         context_length = inputs.input_ids.shape[-1]
 
-        # Llama-3.1 Instruct 用 <|eot_id|> 结束对话，必须把它加入 eos，
-        # 否则即便套了 chat template 模型也不会在回答结束处停止。
+        # Llama-3.1 Instruct 用 <|eot_id|> 结束对话，套了 chat template 时必须
+        # 把它加入 eos，否则模型不会在回答结束处停止。base 模型(无 chat_template)
+        # 不套模板，也不应把 <|eot_id|> 当 eos，否则会干扰其正常续写。
         eos_token_id = [tokenizer.eos_token_id]
         _name = model_name.lower()
-        if "llama-3" in _name or "llama3" in _name:
+        _use_chat = (dataset not in _NO_CHAT_TEMPLATE_DATASETS
+                     and is_instruct_model(tokenizer, model_name))
+        if _use_chat and ("llama-3" in _name or "llama3" in _name):
             try:
                 eot_id = tokenizer.convert_tokens_to_ids("<|eot_id|>")
                 if eot_id is not None and eot_id >= 0:
@@ -361,6 +387,7 @@ def evaluate(lm, args, logger):
     #     "dureader", "gov_report", "qmsum", "multi_news", "trec", "triviaqa", "samsum", "lsht", \
     #     "passage_count", "passage_retrieval_en", "passage_retrieval_zh", "lcc", "repobench-p"]
     datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
+    # datasets = ['multi_news']
     # datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa"]
     if args.eval_datasets:
         datasets = [d.strip() for d in args.eval_datasets.split(",") if d.strip()]
@@ -408,6 +435,8 @@ def evaluate(lm, args, logger):
     out_path = f"pred/{pred_dir_tag}/result.json"
     with open(out_path, "w") as f:
         json.dump(scores, f, ensure_ascii=False, indent=4)
+    
+    logger.info(scores)
 
     # eval math: gsm8k, math500, aime
     # dataset = "aime25"
@@ -419,36 +448,36 @@ def evaluate(lm, args, logger):
     #                  save_path=save_path, device=device,
     #                  batch_size=args.eval_batch_size)
 
-    if args.tasks != "":
-        import lm_eval
-        from lm_eval import utils as lm_eval_utils
-        from lm_eval.models.huggingface import HFLM
+    # if args.tasks != "":
+    #     import lm_eval
+    #     from lm_eval import utils as lm_eval_utils
+    #     from lm_eval.models.huggingface import HFLM
 
-        tokenizer = transformers.AutoTokenizer.from_pretrained(args.model, use_fast=False)
-        hflm = HFLM(pretrained=lm.model, tokenizer=tokenizer, batch_size=12)
-        # task_manager = lm_eval.tasks.TaskManager()
-        # task_manager = task_manager
-        task_names = args.tasks.split(',')
+    #     tokenizer = transformers.AutoTokenizer.from_pretrained(args.model, use_fast=False)
+    #     hflm = HFLM(pretrained=lm.model, tokenizer=tokenizer, batch_size=12)
+    #     # task_manager = lm_eval.tasks.TaskManager()
+    #     # task_manager = task_manager
+    #     task_names = args.tasks.split(',')
 
-        for task_name in task_names:
-            logger.info(f"Evaluating {task_name}...") 
-            # result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=6, gen_kwargs={"max_gen_toks": 16384, "until": ["<|im_end|>", "<|eot_id|>"]}, log_samples=True)
-            # result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=12, gen_kwargs={"max_gen_toks": 12288, "do_sample": True, "temperature": 0.6, "top_p": 0.95})
-            result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=12, gen_kwargs={"max_gen_toks": 1024, "do_sample": True, "temperature": 0.6, "top_p": 0.95})
-            results = result["results"]
-            logger.info(results)
+    #     for task_name in task_names:
+    #         logger.info(f"Evaluating {task_name}...") 
+    #         # result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=6, gen_kwargs={"max_gen_toks": 16384, "until": ["<|im_end|>", "<|eot_id|>"]}, log_samples=True)
+    #         # result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=12, gen_kwargs={"max_gen_toks": 12288, "do_sample": True, "temperature": 0.6, "top_p": 0.95})
+    #         result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=12, gen_kwargs={"max_gen_toks": 1024, "do_sample": True, "temperature": 0.6, "top_p": 0.95})
+    #         results = result["results"]
+    #         logger.info(results)
 
-        # QAresults = {}
-        # for task_name in task_names:
-        #     logger.info(f"Evaluating {task_name}...")
-        #     result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=1)['results']
-        #     result = result[task_name]
-        #     acc = round(result.get('acc_norm,none', result['acc,none']) * 100, 2)
-        #     QAresults[task_name] = acc
-        #     logger.info(f"acc: {acc}%")
-        # metric_vals = {task: result for task, result in QAresults.items()}
-        # metric_vals['acc_avg'] = round(sum(metric_vals.values()) / len(metric_vals.values()), 2)
-        # logger.info(metric_vals)
+    #     # QAresults = {}
+    #     # for task_name in task_names:
+    #     #     logger.info(f"Evaluating {task_name}...")
+    #     #     result = lm_eval.simple_evaluate(hflm, tasks=[task_name], batch_size=1)['results']
+    #     #     result = result[task_name]
+    #     #     acc = round(result.get('acc_norm,none', result['acc,none']) * 100, 2)
+    #     #     QAresults[task_name] = acc
+    #     #     logger.info(f"acc: {acc}%")
+    #     # metric_vals = {task: result for task, result in QAresults.items()}
+    #     # metric_vals['acc_avg'] = round(sum(metric_vals.values()) / len(metric_vals.values()), 2)
+    #     # logger.info(metric_vals)
 
     return results
 
