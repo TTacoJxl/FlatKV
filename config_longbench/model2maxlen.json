@@ -26,5 +26,6 @@
     "Qwen2.5-7B": 4096,
     "DeepSeek-R1-Distill-Llama-8B":16396,
     "qwen3-8b-instruct":32768,
-    "llama-3.1-8b-instruct": 131072
+    "llama-3.1-8b-instruct": 131072,
+    "llama3-8b": 8192
 }

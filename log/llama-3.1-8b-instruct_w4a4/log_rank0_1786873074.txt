@@ -27,3 +27,11 @@
 [2026-08-16 17:38:44 root] (duquant.py 206): INFO === Start quantize layer 22 ===
 [2026-08-16 17:38:46 root] (duquant.py 206): INFO === Start quantize layer 23 ===
 [2026-08-16 17:38:48 root] (duquant.py 206): INFO === Start quantize layer 24 ===
+[2026-08-16 17:38:50 root] (duquant.py 206): INFO === Start quantize layer 25 ===
+[2026-08-16 17:38:52 root] (duquant.py 206): INFO === Start quantize layer 26 ===
+[2026-08-16 17:38:54 root] (duquant.py 206): INFO === Start quantize layer 27 ===
+[2026-08-16 17:38:56 root] (duquant.py 206): INFO === Start quantize layer 28 ===
+[2026-08-16 17:38:57 root] (duquant.py 206): INFO === Start quantize layer 29 ===
+[2026-08-16 17:38:59 root] (duquant.py 206): INFO === Start quantize layer 30 ===
+[2026-08-16 17:39:02 root] (duquant.py 206): INFO === Start quantize layer 31 ===
+[2026-08-16 17:39:04 root] (main_batch.py 808): INFO 62.358280658721924

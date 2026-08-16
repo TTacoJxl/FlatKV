@@ -8,6 +8,8 @@
 # ../../../data/model/qwen2.5-3b  or  Qwen/Qwen2.5-3B
 
 #../../public_models/llama2-7b   ../../public_models/Llama-3-8B  0.62  0.91     0.61   0.89      ../../../mnt2/public_models/DeepSeek-R1-Distill-Llama-8B
+# --model /data/work/run_codes/models/llama-3.1-8b-instruct \
+
 
 # for Llama models:
 python main_batch.py \
@@ -16,14 +18,14 @@ python main_batch.py \
     --epochs 0 \
     --wbits 4 \
     --abits 4 \
-    --model /data/work/run_codes/models/llama-3.1-8b-instruct \
+    --model /data/work/run_codes/models/llama3-8b \
     --lwc \
     --alpha 0.6 \
     --lac 0.9 \
     --swc 0.8 \
     --eval_ppl \
     --task arc_easy \
-    --eval_batch_size 4 \
+    --eval_batch_size 16 \
     # --eval_datasets qasper \
 
 # arc_easy,arc_challenge,winogrande,lambada_openai,hellaswag,boolq,piqa
@@ -37,9 +39,9 @@ rsync -avz --progress \
   koala:/data/work/run_codes/FlatKV/pred \
   /Users/lin/threed-code/haokunlin/my-proj/output/pred_0816_bs/
 
-rsync -avz --progress \
-  koala:/data/work/run_codes/FlatKV/math_evaluation \
-  /Users/lin/threed-code/haokunlin/my-proj/output/math_evaluation_0816_bs/
+# rsync -avz --progress \
+#   koala:/data/work/run_codes/FlatKV/math_evaluation \
+#   /Users/lin/threed-code/haokunlin/my-proj/output/math_evaluation_0816_bs/
 
 # python main.py \
 #     --block_size 128 \

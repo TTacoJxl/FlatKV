@@ -360,8 +360,8 @@ def evaluate(lm, args, logger):
     # datasets = ["qasper", "multifieldqa_en", "multifieldqa_zh", "hotpotqa", "2wikimqa", "musique", \
     #     "dureader", "gov_report", "qmsum", "multi_news", "trec", "triviaqa", "samsum", "lsht", \
     #     "passage_count", "passage_retrieval_en", "passage_retrieval_zh", "lcc", "repobench-p"]
-    # datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
-    datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa"]
+    datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa", "gov_report", "trec", "triviaqa", "samsum", "lcc", "repobench-p"]
+    # datasets = ["qasper", "multifieldqa_en", "hotpotqa", "2wikimqa"]
     if args.eval_datasets:
         datasets = [d.strip() for d in args.eval_datasets.split(",") if d.strip()]
     for dataset in datasets:
@@ -410,14 +410,14 @@ def evaluate(lm, args, logger):
         json.dump(scores, f, ensure_ascii=False, indent=4)
 
     # eval math: gsm8k, math500, aime
-    dataset = "aime25"
-    datasets_root = "./datasets"
-    # 保存路径加上 batch/suffix 前缀方便区分不同配置的结果
-    save_path = f"./math_evaluation/{model_name}_{max_length}_{dataset}_outputs_bs{args.eval_batch_size}_{time}.jsonl"
-    device = "cuda:0"
-    score = run_math(model, tokenizer, dataset=dataset, datasets_root=datasets_root,
-                     save_path=save_path, device=device,
-                     batch_size=args.eval_batch_size)
+    # dataset = "aime25"
+    # datasets_root = "./datasets"
+    # # 保存路径加上 batch/suffix 前缀方便区分不同配置的结果
+    # save_path = f"./math_evaluation/{model_name}_{max_length}_{dataset}_outputs_bs{args.eval_batch_size}_{time}.jsonl"
+    # device = "cuda:0"
+    # score = run_math(model, tokenizer, dataset=dataset, datasets_root=datasets_root,
+    #                  save_path=save_path, device=device,
+    #                  batch_size=args.eval_batch_size)
 
     if args.tasks != "":
         import lm_eval
