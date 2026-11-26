@@ -506,6 +506,22 @@ def main():
                         type=int,
                         default=128,
                         help="block size for rotation matrices")
+    # fast evaluation path (quantize/fast_eval.py)
+    parser.add_argument("--no_fast_eval", action="store_true",
+                        help="use the original (slow) reference eval path")
+    parser.add_argument("--eager_attn", action="store_true",
+                        help="fast eval: eager attention instead of SDPA")
+    parser.add_argument("--fix_decode_rope", action="store_true",
+                        help="fast eval (Qwen3): rotate new keys with their own "
+                             "positions and cache post-RoPE keys; the reference "
+                             "code rotates the whole pre-RoPE cache with the "
+                             "current position while decoding")
+    parser.add_argument("--no_fused_quant", action="store_true",
+                        help="fast eval: use the PyTorch K/V fake quantizer instead of the "
+                             "(bit-exact) fused Triton kernel")
+    parser.add_argument("--gqa_decode", type=str, default="none", choices=["none", "sdpa", "matmul"],
+                        help="fast eval: decode-step attention per kv head without repeat_kv "
+                             "('matmul' is fastest at long context; not bit-identical)")
 
     # MMLU
     parser.add_argument("--mmlu_data_dir",
@@ -726,6 +742,15 @@ def main():
             logger,
         )
         logger.info(time.time() - tick)
+    if args.wbits < 16 or args.abits < 16:
+        from quantize.fast_eval import enable_fast_eval
+        stats = enable_fast_eval(lm.model,
+                                 enable=not args.no_fast_eval,
+                                 sdpa=not args.eager_attn,
+                                 fix_decode_rope=args.fix_decode_rope,
+                                 fused_quant=not args.no_fused_quant,
+                                 gqa_decode={"none": False, "sdpa": True, "matmul": "matmul"}[args.gqa_decode])
+        logger.info(f"fast eval: {stats}")
     evaluate(lm, args, logger)
 
 if __name__ == "__main__":

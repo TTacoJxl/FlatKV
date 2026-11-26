@@ -82,6 +82,68 @@ Currently, we support LLaMA series (LLaMA 1, 2 and 3), Vicuna series, and Mistra
 | Vicuna-v1.5 | ✅     | ✅    | ---  | ---     |
 | Mistral     | ✅     | ---  | ---  | ---     |
 
+## ⚡ Fast KV-quant evaluation (Qwen3)
+
+A faster eval/decode path for the 2-bit K/V cache quantization in `models/int_Qwen3_layer.py`.
+Calibration is unchanged; the fast path is switched on after calibration (or `--resume`).
+
+| Piece | File | Effect | Numerics vs. reference |
+|---|---|---|---|
+| Skip no-op activation quantizers | `quantize/int_linear.py` | fewer kernels | bit-identical |
+| Transform only the new tokens' K/V (cache keeps restored K/V) | `models/int_Qwen3_layer.py` | decode O(1) instead of re-transforming the whole cache | bit-identical |
+| Fused Triton 2-bit K/V fake quant | `quantize/kv_quant_triton.py` | 1 kernel instead of ~20 (incl. a sort), 5–17x per call | bit-identical |
+| SDPA attention | `models/int_Qwen3_layer.py` | faster prefill | fp16 rounding only |
+| GQA decode attention (`gqa_decode="matmul"`) | `models/int_Qwen3_layer.py` | no `repeat_kv` copy of the cache; 32K-context step 101 → 32 ms | fp16 rounding only |
+| CUDA-graph decoder (static cache, length buckets, batched sampling) | `quantize/graph_decode.py` | removes launch overhead, ~2x decode | same kernels as eager |
+
+**Decode RoPE fix.** The reference Qwen3 layer caches pre-RoPE keys and, while decoding, rotates the
+*whole* cache with the current position's cos/sin, so all cached keys share one position.
+Prefill/PPL is unaffected, but generation degenerates (GSM8K 0/24 vs 95 for FP16 in our test).
+`fix_decode_rope=True` (`--fix_decode_rope`) rotates new keys with their own positions and caches
+post-RoPE keys (GSM8K 86/100 non-thinking; 93% on finished thinking-mode samples). It is off by
+default to keep the reference behaviour; **turn it on for any generation task.**
+
+### With `main.py`
+```bash
+python main.py ... --fix_decode_rope --gqa_decode matmul
+#   --no_fast_eval     reference (slow) path
+#   --eager_attn       eager attention instead of SDPA
+#   --no_fused_quant   PyTorch K/V quantizer instead of the Triton kernel
+```
+
+### From Python
+```python
+from quantize.fast_eval import enable_fast_eval
+from quantize.graph_decode import GraphDecoder
+
+# after duquant(...) calibration, model on GPU
+enable_fast_eval(model, fix_decode_rope=True, fused_quant=True, gqa_decode="matmul")
+
+# CUDA-graph decoding: batch_size samples of one prompt decoded together
+dec = GraphDecoder(model, max_cache_len=32768, batch_size=4)
+rows = dec.generate_batch(input_ids, max_new_tokens=32768 - input_ids.shape[1],
+                          eos_token_id=[151645, 151643], do_sample=True,
+                          temperature=0.6, top_k=20, top_p=0.95)   # list of 4 token lists
+# batch_size=1: dec.generate(input_ids, max_new_tokens=..., eos_token_id=...) -> 1-D tensor
+```
+Plain `model.generate()` / PPL evaluation also use the fast path once `enable_fast_eval` is called.
+
+### Speed (Qwen3-8B, 2-bit KV, one 48 GB GPU)
+| | decode tok/s (short ctx) | step @ 32K ctx |
+|---|---|---|
+| reference code | ~8.7 | — (re-transforms the whole cache every step) |
+| fast path, HF `generate` | 14.6 | 101 ms |
+| + fused Triton quant | 18.1 | — |
+| + CUDA graph | 35–41 | 101 ms |
+| + GQA decode (`matmul`) | 41 | 32 ms |
+| + batch 4 (same prompt) | 4 × 37.5 | 48 ms |
+
+Check the kernel: `python tests/test_kv_quant_triton.py` (bit-exactness against the PyTorch quantizer + timing).
+
+Notes: Qwen3 layer only; `GraphDecoder` decodes one prompt at a time (its batch rows are samples of
+that prompt); this is still *fake* quantization (the cache holds dequantized fp16), so it measures
+accuracy and speed of the algorithm, not memory savings.
+
 ## 📜 Result
 
 - DuQuant achieves SoTA performance in PPL evaluation under W4A4 quantization.

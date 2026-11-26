@@ -123,8 +123,214 @@ class QuantQwenAttention(nn.Module):
         self.q_norm = DuQwenRMSNorm(org_module.q_norm,eps=org_module.q_norm.variance_epsilon)
         self.k_norm = DuQwenRMSNorm(org_module.k_norm,eps=org_module.k_norm.variance_epsilon)
 
+        # ---- fast eval path (see prepare_fast_eval / _fast_forward) ----
+        self.fast_eval = False
+        self.fast_sdpa = True
+        self.fix_decode_rope = False
+        self.exact_transform = True
+        self.fused_quant = False
+        self.gqa_decode = False
+        self.kv_limit = None   # set by GraphDecoder: attend only to the first kv_limit static-cache slots
+        self._fast_mats = None
+        # K channel centre: "midrange" ((max+min)/2, original code) or "mean" (paper Eq. 2)
+        self.key_center = getattr(args, "key_center", "midrange") if args is not None else "midrange"
+
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
         return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+
+    # ------------------------------------------------------------------
+    # Fast eval path
+    #
+    # The K/V pipeline of the reference forward() is, per token row x:
+    #     x -> T (rotation + permutation, a fixed linear map) -> fake-quant
+    #       -> T^-1 -> (+ key_mean for K)
+    # Every step is token-local, but the reference applies T^-1 (and the
+    # key_mean add) to the *whole* cache at every decoding step, which makes
+    # decoding O(L^2). Here T and T^-1 are materialised once as dense
+    # matrices (by pushing the identity through the original
+    # init_duquant_reorder, so they are exactly the maps the reference
+    # applies) and only the new tokens are transformed; the cache then holds
+    # already-restored K/V.
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def prepare_fast_eval(self, enable=True, sdpa=True, fix_decode_rope=False, exact_transform=True,
+                          fused_quant=True, gqa_decode=False):
+        self.fast_eval = False
+        self._fast_mats = None
+        self.fused_quant = False
+        if not enable:
+            return False
+        for q in (self.duquant_k_quantizer, self.duquant_v_quantizer):
+            if hasattr(q, 'smooth_scales') or q.let_s is not None:
+                raise RuntimeError("fast eval: smooth_scales/let_s on the K/V quantizer is not supported")
+            if q.quant_method != 'duquant' or q.rotate is not True:
+                raise RuntimeError("fast eval: expected duquant K/V quantizers with rotate=True")
+            if q.dynamic_method not in ("per_token", "per_channel"):
+                raise RuntimeError("fast eval: unsupported dynamic_method %s" % q.dynamic_method)
+            if not torch.is_tensor(q.R) or q.permutation_list is None:
+                raise RuntimeError("fast eval: K/V rotations are not calibrated yet")
+        if not (bool(self.is_eval1) and bool(self.is_eval2)):
+            raise RuntimeError("fast eval: call register_duquant_params() (calibration) first")
+        self.fast_sdpa = sdpa
+        self.fix_decode_rope = fix_decode_rope
+        self.exact_transform = exact_transform
+        self.gqa_decode = gqa_decode
+        if fused_quant:
+            try:
+                from quantize.kv_quant_triton import fused_supported
+                self.fused_quant = all(m.use_act_quant and fused_supported(m.x2_quantizer)
+                                       for m in (self.qkt_matmul, self.pv_matmul))
+            except ImportError:
+                self.fused_quant = False
+        self.fast_eval = True
+        return True
+
+    def _quant_kv(self, matmul, x):
+        """2-bit fake quant of K or V, shaped (bsz, kvh, q_len, hd) as quant_x2 expects."""
+        if self.fused_quant and x.is_cuda and x.dtype == torch.float16:
+            from quantize.kv_quant_triton import kv_fake_quant
+            return kv_fake_quant(x, matmul.x2_quantizer)
+        return matmul.quant_x2(x)
+
+    @torch.no_grad()
+    def _build_fast_mats(self, device):
+        dim = self.num_key_value_heads * self.head_dim
+        one = torch.tensor(1)
+        mats = {}
+        for name, q in (("k", self.duquant_k_quantizer), ("v", self.duquant_v_quantizer)):
+            eye = torch.eye(dim, device=device, dtype=torch.float32)
+            fwd = q.init_duquant_reorder(eye.clone(), is_eval=one, init_rotation=False)
+            inv = q.init_duquant_reorder(eye.clone(), is_eval=one, init_rotation=True)
+            mats[name] = (fwd.reshape(dim, dim).contiguous(), inv.reshape(dim, dim).contiguous())
+        self._fast_mats = (device, mats)
+        return mats
+
+    @staticmethod
+    def _apply_mat(x, mat):
+        return torch.matmul(x.float(), mat).to(x.dtype)
+
+    def _fast_forward(self, hidden_states, attention_mask, past_key_value,
+                      output_attentions, cache_position, position_embeddings):
+        bsz, q_len, _ = hidden_states.size()
+        shape = hidden_states.shape
+        kvh, hd = self.num_key_value_heads, self.head_dim
+
+        if not self.exact_transform:
+            if self._fast_mats is None or self._fast_mats[0] != hidden_states.device:
+                mats = self._build_fast_mats(hidden_states.device)
+            else:
+                mats = self._fast_mats[1]
+            Tk, Tk_inv = mats["k"]
+            Tv, Tv_inv = mats["v"]
+
+        query_states = self.q_norm(self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, hd)).view(shape)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(bsz, q_len, kvh, hd)).view(bsz, q_len, -1)
+        value_states = self.v_proj(hidden_states)
+        cos, sin = position_embeddings
+
+        # channel-wise centre (computed at prefill, reused while decoding)
+        if q_len > 1:
+            if self.key_center == "mean":
+                km = key_states.mean(dim=-2)
+            else:
+                km = (torch.amax(key_states, dim=-2) + torch.amin(key_states, dim=-2)) / 2
+            # keep a stable buffer so a captured CUDA graph (decode) sees each new prompt's centre
+            if torch.is_tensor(self.key_mean) and self.key_mean.shape == km.shape \
+                    and self.key_mean.device == km.device and self.key_mean.dtype == km.dtype:
+                self.key_mean.copy_(km)
+            else:
+                self.key_mean = km
+        key_mean = self.key_mean.unsqueeze(1)
+
+        self.__class__.get_sample_num()
+
+        # transform -> fake-quant -> inverse transform, new tokens only
+        if self.exact_transform:
+            # same op sequence / dtype as the reference (bit-compatible)
+            kq, vq = self.duquant_k_quantizer, self.duquant_v_quantizer
+            k = kq.init_duquant_reorder(key_states - key_mean, is_eval=True, init_rotation=False)
+            v = vq.init_duquant_reorder(value_states, is_eval=True, init_rotation=False)
+        else:
+            k = self._apply_mat(key_states - key_mean, Tk)
+            v = self._apply_mat(value_states, Tv)
+        k = self._quant_kv(self.qkt_matmul, k.reshape(bsz, kvh, q_len, hd)).reshape(bsz, q_len, -1)
+        v = self._quant_kv(self.pv_matmul, v.reshape(bsz, kvh, q_len, hd)).reshape(bsz, q_len, -1)
+        if self.exact_transform:
+            k = kq.init_duquant_reorder(k.reshape(bsz * q_len, -1), is_eval=True, init_rotation=True)
+            v = vq.init_duquant_reorder(v.reshape(bsz * q_len, -1), is_eval=True, init_rotation=True)
+            k = k.reshape(bsz, q_len, -1) + key_mean
+            v = v.reshape(bsz, q_len, -1)
+        else:
+            k = self._apply_mat(k, Tk_inv) + key_mean
+            v = self._apply_mat(v, Tv_inv)
+
+        query_states = query_states.view(bsz, q_len, self.num_heads, hd).transpose(1, 2)
+        key_states = k.view(bsz, q_len, kvh, hd).transpose(1, 2)
+        value_states = v.view(bsz, q_len, kvh, hd).transpose(1, 2)
+
+        cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
+        if self.fix_decode_rope:
+            # standard: rotate new tokens with their own positions, cache post-RoPE K
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+            if past_key_value is not None:
+                key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+                if self.kv_limit is not None:
+                    key_states = key_states[:, :, :self.kv_limit]
+                    value_states = value_states[:, :, :self.kv_limit]
+        else:
+            # reference behaviour: cache pre-RoPE K and rotate the whole cache with
+            # the cos/sin of the *current* positions (see notes in the PR/README)
+            if past_key_value is not None:
+                key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+                if self.kv_limit is not None:
+                    key_states = key_states[:, :, :self.kv_limit]
+                    value_states = value_states[:, :, :self.kv_limit]
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+        kv_len = key_states.shape[-2]
+        mask = attention_mask[:, :, :, :kv_len] if attention_mask is not None else None
+
+        attn_weights = None
+        if self.gqa_decode and self.fast_sdpa and not output_attentions and q_len == 1 \
+                and (mask is None or mask.shape[1] == 1):
+            # decode: query heads g*n_rep .. g*n_rep+n_rep-1 share kv head g (as in repeat_kv), so
+            # treat them as n_rep query rows of kv head g -- no repeat_kv copy of the whole cache.
+            n_rep = self.num_key_value_groups
+            if mask is not None and mask.dtype != query_states.dtype:
+                mask = mask.to(query_states.dtype)
+            q = query_states.reshape(bsz, kvh, n_rep, hd)
+            if self.gqa_decode == "matmul":
+                # batched GEMMs parallelise over the kv length (SDPA's kernel only gets bsz*kvh blocks)
+                scores = torch.matmul(q, key_states.transpose(2, 3)) * (1.0 / math.sqrt(hd))
+                if mask is not None:
+                    scores = scores + mask
+                probs = torch.softmax(scores.float(), dim=-1).to(value_states.dtype)
+                attn_output = torch.matmul(probs, value_states)
+            else:
+                attn_output = F.scaled_dot_product_attention(q, key_states, value_states, attn_mask=mask)
+            attn_output = attn_output.reshape(bsz, self.num_heads, 1, hd)
+            attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, self.hidden_size)
+            return self.o_proj(attn_output), None, past_key_value
+
+        key_states = repeat_kv(key_states, self.num_key_value_groups)
+        value_states = repeat_kv(value_states, self.num_key_value_groups)
+        if self.fast_sdpa and not output_attentions:
+            if mask is not None and mask.dtype != query_states.dtype:
+                mask = mask.to(query_states.dtype)
+            attn_output = F.scaled_dot_product_attention(query_states, key_states, value_states, attn_mask=mask)
+        else:
+            attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(hd)
+            if mask is not None:
+                attn_weights = attn_weights + mask
+                attn_weights = torch.max(attn_weights, torch.tensor(torch.finfo(attn_weights.dtype).min))
+            attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+            attn_output = torch.matmul(attn_weights, value_states)
+
+        attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, self.hidden_size)
+        attn_output = self.o_proj(attn_output)
+        if not output_attentions:
+            attn_weights = None
+        return attn_output, attn_weights, past_key_value
 
     def forward(
         self,
@@ -135,6 +341,9 @@ class QuantQwenAttention(nn.Module):
         cache_position = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+        if self.fast_eval:
+            return self._fast_forward(hidden_states, attention_mask, past_key_value,
+                                      output_attentions, cache_position, position_embeddings)
         bsz, q_len, _ = hidden_states.size()
         shape = hidden_states.shape
 
@@ -159,9 +368,12 @@ class QuantQwenAttention(nn.Module):
         # Duquant rotation for K
         if key_states.shape[1] > 1:
         #     self.key_mean = key_states.clone().mean(dim=-2)
-            key_max = torch.amax(key_states.clone(), dim=-2)
-            key_min = torch.amin(key_states.clone(), dim=-2)
-            self.key_mean = (key_max + key_min) / 2
+            if self.key_center == "mean":   # paper Eq. (2)
+                self.key_mean = key_states.mean(dim=-2)
+            else:                           # default: mid-range
+                key_max = torch.amax(key_states.clone(), dim=-2)
+                key_min = torch.amin(key_states.clone(), dim=-2)
+                self.key_mean = (key_max + key_min) / 2
             key_states = key_states - self.key_mean.unsqueeze(1)
         else:
             key_states = key_states - self.key_mean.unsqueeze(1)
@@ -328,6 +540,7 @@ class QuantQwenDecoderLayer(nn.Module):
             attention_mask=attention_mask,
             past_key_value=past_key_value,
             output_attentions=output_attentions,
+            cache_position=cache_position,
             position_embeddings=position_embeddings,
         )
         hidden_states = residual + hidden_states

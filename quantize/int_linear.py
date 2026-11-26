@@ -48,9 +48,36 @@ class QuantLinear(nn.Module):
         self.use_temporary_parameter = False
         self.init_duquant_params = torch.tensor(0) if weight_quant_params[
             'quant_method'] == 'duquant' else torch.tensor(1)
+        # Set by prepare_fast_eval(): the act quantizer is provably an identity
+        # map at eval time, so calling it is pure overhead.
+        self.skip_act_quant = False
+
+    @torch.no_grad()
+    def prepare_fast_eval(self, enable=True):
+        """Skip the activation quantizer when it is a no-op (eval only).
+
+        With n_bits >= 16, UniformAffineQuantizer.forward returns its input
+        unchanged: init_duquant() computes the rotation/permutation on a clone
+        and then discards it (`x = x_clone`). Skipping it is bit-exact.
+        Returns True if the quantizer will be skipped.
+        """
+        q = self.act_quantizer
+        noop = (
+            q is not None
+            and (q.n_bits >= 16 or not q.enable)
+            and not hasattr(q, 'smooth_scales')
+            and q.let_s is None
+            and q.quant_method in (None, 'duquant')
+            # must already be calibrated, otherwise forward() would calibrate
+            and (q.quant_method != 'duquant' or not q.rotate
+                 or bool(q.init_duquant_params))
+        )
+        self.skip_act_quant = bool(enable and noop)
+        return self.skip_act_quant
 
     def forward(self, input: torch.Tensor):
-        if self.use_act_quant and not self.disable_input_quant:
+        if self.use_act_quant and not self.disable_input_quant \
+                and not self.skip_act_quant:
             input = self.act_quantizer(input)
         if self.use_temporary_parameter:
             weight = self.temp_weight
