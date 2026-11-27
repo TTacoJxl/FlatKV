@@ -168,6 +168,70 @@ def _build_prompt(tokenizer, json_obj, prompt_format, max_length, model_name,
     return prompt
 
 
+def _kivi_build_chat(prompt, model_name, tokenizer):
+    """Chat wrapping identical to KIVI/RotateKV/VecInfer pred_long_bench."""
+    name = model_name.lower()
+    if "qwen3" in name:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    if "llama-3" in name and "instruct" in name:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False, add_generation_prompt=True)
+    return prompt
+
+
+def _kivi_prompt_ids(tokenizer, json_obj, prompt_format, max_length, max_gen,
+                     model_name, dataset):
+    """Prompt token ids exactly as the baselines build them: chat template on
+    non few-shot/code tasks, then middle truncation of the final ids so that
+    prompt + generation fits in max_length."""
+    prompt = prompt_format.format(**json_obj)
+    if dataset not in _NO_CHAT_TEMPLATE_DATASETS:
+        prompt = _kivi_build_chat(prompt, model_name, tokenizer)
+    ids = tokenizer(prompt, truncation=False)["input_ids"]
+    max_input = max_length - max_gen
+    if len(ids) > max_input:
+        left = max_input // 2
+        ids = ids[:left] + ids[-(max_input - left):]
+    return ids
+
+
+@torch.no_grad()
+def get_pred_kivi_protocol(model, tokenizer, data, max_length, max_gen,
+                           prompt_format, dataset, device, model_name,
+                           batch_size=1):
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+    preds = []
+    data = list(data)
+    for start in tqdm(range(0, len(data), batch_size)):
+        batch = data[start:start + batch_size]
+        ids = [_kivi_prompt_ids(tokenizer, obj, prompt_format, max_length,
+                                max_gen, model_name, dataset) for obj in batch]
+        inputs = tokenizer.pad({"input_ids": ids}, padding=True,
+                               return_tensors="pt").to(device)
+        context_length = inputs["input_ids"].shape[-1]
+        gen_kwargs = dict(max_new_tokens=max_gen, num_beams=1, do_sample=False,
+                          temperature=1.0, pad_token_id=tokenizer.pad_token_id)
+        if dataset == "samsum":
+            gen_kwargs["min_length"] = context_length + 1
+            gen_kwargs["eos_token_id"] = [
+                tokenizer.eos_token_id,
+                tokenizer.encode("\n", add_special_tokens=False)[-1],
+            ]
+        outputs = model.generate(**inputs, **gen_kwargs)
+        batch_preds = tokenizer.batch_decode(outputs[:, context_length:],
+                                             skip_special_tokens=True)
+        for obj, pred in zip(batch, batch_preds):
+            preds.append({"pred": pred, "answers": obj["answers"],
+                          "all_classes": obj["all_classes"],
+                          "length": obj["length"]})
+    return preds
+
+
 @torch.no_grad()
 def get_pred(
     model,
@@ -180,7 +244,12 @@ def get_pred(
     device,
     model_name,
     batch_size=1,
+    protocol="legacy",
 ):
+    if protocol == "kivi":
+        return get_pred_kivi_protocol(model, tokenizer, data, max_length,
+                                      max_gen, prompt_format, dataset, device,
+                                      model_name, batch_size=batch_size)
     # 生成任务必须使用 left padding，否则 batch 内短序列生成会错位
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -463,7 +532,8 @@ def evaluate(lm, args, logger):
         max_gen = dataset2maxlen[dataset]
         preds = get_pred(model, tokenizer, data, max_length, max_gen,
                          prompt_format, dataset, utl.DEV, model_name,
-                         batch_size=args.eval_batch_size)
+                         batch_size=args.eval_batch_size,
+                         protocol=args.longbench_protocol)
         with open(out_path, "w", encoding="utf-8") as f:
             for pred in preds:
                 json.dump(pred, f, ensure_ascii=False)
@@ -623,6 +693,14 @@ def main():
                         type=int,
                         default=2,
                         help="rank used for activation calibration extrema (2 = baseline; use 3 for the g128 ablation)")
+    parser.add_argument("--kv_residual_length", type=int, default=1,
+                        help="most recent tokens whose K/V stay full precision in decode "
+                             "attention (the cache itself stays 2-bit); 1 = current token "
+                             "only, 128 = KIVI/VecInfer-style window, 0 = none")
+    parser.add_argument("--longbench_protocol", choices=["kivi", "legacy"], default="kivi",
+                        help="kivi: tokenizer chat template, middle truncation of the final "
+                             "ids to max_length - max_gen and default EOS, as in KIVI/RotateKV/"
+                             "VecInfer; legacy: previous hand-written Llama-3 template")
     parser.add_argument("--let_lr", type=float, default=5e-3)
     parser.add_argument("--smooth_lr", type=float, default=1e-4)
     parser.add_argument("--lwc_lr", type=float, default=1e-2)

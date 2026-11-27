@@ -17,6 +17,7 @@ from models.transformation import *
 from quantize.quantizer_v import UniformAffineQuantizer_duquant_k, UniformAffineQuantizer_duquant_v
 import time
 from utils import get_rot, exchange_row_col, get_hadamard
+from models.kv_residual import kv_for_attention
 
 
 
@@ -270,13 +271,13 @@ class QuantLlamaAttention(nn.Module):
             key_states, value_states = past_key_value.update(
                 key_states, value_states, self.layer_idx, cache_kwargs)
             
-        if key_states_ori.shape[2] == 1:
-            key_states[:, :, -1, :] = key_states_ori.squeeze(2)
-            value_states[:, :, -1, :] = value_states_ori.squeeze(2)
-        else:
-        # if key_states_ori.shape[2] != 1:
-            key_states = key_states_ori
-            value_states = value_states_ori
+        # The cache keeps only 2-bit K/V. Prefill attention and the recent
+        # full-precision window use the original K/V without writing them
+        # back into the cache (see models/kv_residual.py).
+        key_states, value_states = kv_for_attention(
+            self, key_states if past_key_value is not None else None,
+            value_states if past_key_value is not None else None,
+            key_states_ori, value_states_ori)
 
         # repeat k/v heads if n_kv_heads < n_heads
         key_states = repeat_kv(key_states, self.num_key_value_groups)
