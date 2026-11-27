@@ -18,7 +18,9 @@ from quantize.int_linear import QuantLinear
 
 @torch.no_grad()
 def enable_fast_eval(model, enable=True, sdpa=True, fix_decode_rope=False,
-                     exact_transform=True, fused_quant=True, gqa_decode=False):
+                     exact_transform=True, fused_quant=True, gqa_decode=False, kv_bypass=False,
+                     kv_window=0, kv_sink=0):
+    """kv_bypass=True: no K/V quantization at all (FP16 baseline on the same fast decode path)."""
     n_linear_skipped, n_attn = 0, 0
     for module in model.modules():
         if isinstance(module, QuantLinear):
@@ -27,7 +29,7 @@ def enable_fast_eval(model, enable=True, sdpa=True, fix_decode_rope=False,
             n_attn += int(module.prepare_fast_eval(
                 enable=enable, sdpa=sdpa, fix_decode_rope=fix_decode_rope,
                 exact_transform=exact_transform, fused_quant=fused_quant,
-                gqa_decode=gqa_decode))
+                gqa_decode=gqa_decode, kv_bypass=kv_bypass, kv_window=kv_window, kv_sink=kv_sink))
     n_fused = sum(int(getattr(m, "fused_quant", False)) for m in model.modules()
                   if hasattr(m, "prepare_fast_eval") and not isinstance(m, QuantLinear))
     return {"linear_act_quant_skipped": n_linear_skipped,

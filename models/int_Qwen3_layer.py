@@ -120,8 +120,13 @@ class QuantQwenAttention(nn.Module):
         self.is_eval1 = torch.tensor(0)
         self.is_eval2 = torch.tensor(0)
         self.key_mean = torch.tensor(0)
-        self.q_norm = DuQwenRMSNorm(org_module.q_norm,eps=org_module.q_norm.variance_epsilon)
-        self.k_norm = DuQwenRMSNorm(org_module.k_norm,eps=org_module.k_norm.variance_epsilon)
+        # Qwen3 has per-head Q/K RMSNorm; Llama-architecture models (e.g. DeepSeek-R1-Distill-Llama) do not.
+        if hasattr(org_module, "q_norm"):
+            self.q_norm = DuQwenRMSNorm(org_module.q_norm,eps=org_module.q_norm.variance_epsilon)
+            self.k_norm = DuQwenRMSNorm(org_module.k_norm,eps=org_module.k_norm.variance_epsilon)
+        else:
+            self.q_norm = nn.Identity()
+            self.k_norm = nn.Identity()
 
         # ---- fast eval path (see prepare_fast_eval / _fast_forward) ----
         self.fast_eval = False
@@ -130,6 +135,16 @@ class QuantQwenAttention(nn.Module):
         self.exact_transform = True
         self.fused_quant = False
         self.gqa_decode = False
+        self.kv_bypass = False  # FP16 baseline: skip K/V centring / rotation / quantization
+        # KIVI / VecInfer-style full-precision tokens (decode attention only; the cache stays 2-bit):
+        #   kv_sink   first N tokens
+        #   kv_window flush-style recent window of R tokens including the sinks: recent tokens are
+        #             grouped in aligned blocks of W = R - N positions (starting at N) and the block
+        #             holding the current token is FP16, i.e. 1..W recent tokens, as in VecInfer's
+        #             residual cache that is quantized whenever it fills up.
+        # Prefill attention then uses the unquantized K/V (as KIVI / VecInfer do).
+        self.kv_window = 0
+        self.kv_sink = 0
         self.kv_limit = None   # set by GraphDecoder: attend only to the first kv_limit static-cache slots
         self._fast_mats = None
         # K channel centre: "midrange" ((max+min)/2, original code) or "mean" (paper Eq. 2)
@@ -154,8 +169,14 @@ class QuantQwenAttention(nn.Module):
     # ------------------------------------------------------------------
     @torch.no_grad()
     def prepare_fast_eval(self, enable=True, sdpa=True, fix_decode_rope=False, exact_transform=True,
-                          fused_quant=True, gqa_decode=False):
+                          fused_quant=True, gqa_decode=False, kv_bypass=False, kv_window=0, kv_sink=0):
         self.fast_eval = False
+        self.kv_bypass = kv_bypass
+        self.kv_window, self.kv_sink = int(kv_window), int(kv_sink)
+        if self.kv_window and self.kv_window <= self.kv_sink:
+            raise ValueError("kv_window must exceed kv_sink")
+        if (self.kv_window or self.kv_sink) and not fix_decode_rope:
+            raise ValueError("kv_window / kv_sink need fix_decode_rope=True")
         self._fast_mats = None
         self.fused_quant = False
         if not enable:
@@ -209,6 +230,81 @@ class QuantQwenAttention(nn.Module):
     def _apply_mat(x, mat):
         return torch.matmul(x.float(), mat).to(x.dtype)
 
+    # ---- full-precision sink / recent-window tokens -------------------------------------------
+    def _fp_prefill(self, k_fp, v_fp):
+        B, H, P, D = k_fp.shape
+        N, R = self.kv_sink, self.kv_window
+        # stable buffers (re-used across prompts so a captured decode graph keeps seeing them)
+        def buf(name, n):
+            t = getattr(self, name, None)
+            if not (torch.is_tensor(t) and t.shape == (B, H, n, D) and t.device == k_fp.device and t.dtype == k_fp.dtype):
+                t = k_fp.new_zeros(B, H, n, D); setattr(self, name, t)
+            t.zero_()
+            return t
+        if N:
+            n = min(N, P)
+            buf("_sink_k", N)[:, :, :n] = k_fp[:, :, :n]
+            buf("_sink_v", N)[:, :, :n] = v_fp[:, :, :n]
+        if R:
+            W = R - N
+            start = N + max(P - 1 - N, 0) // W * W if P > N else P
+            buf("_ring_k", W)[:, :, :P - start] = k_fp[:, :, start:]
+            buf("_ring_v", W)[:, :, :P - start] = v_fp[:, :, start:]
+        # reference path: all unquantized K/V
+        self._shadow_k, self._shadow_v = k_fp, v_fp
+
+    def _fp_positions(self, L, t):
+        """bool [L]: positions < L that are FP16 when the current token is at position t (tensor)."""
+        pos = torch.arange(L, device=t.device)
+        N, R = self.kv_sink, self.kv_window
+        fp = pos < N
+        if R:
+            W = R - N
+            blk_start = t - (t - N) % W
+            fp = fp | (pos >= blk_start)
+        return fp
+
+    def _fp_reference(self, key_c, value_c, k_fp, v_fp, cache_position):
+        """Simple definition (DynamicCache, eager): K/V = cache, with the FP16 positions taken from
+        a full unquantized shadow copy. Used to check _fp_decode_attn."""
+        self._shadow_k = torch.cat([self._shadow_k, k_fp], dim=2)
+        self._shadow_v = torch.cat([self._shadow_v, v_fp], dim=2)
+        L = key_c.shape[2]
+        assert self._shadow_k.shape[2] == L, "reference FP16 path needs a DynamicCache"
+        fp = self._fp_positions(L, cache_position[-1])[None, None, :, None]
+        return torch.where(fp, self._shadow_k, key_c), torch.where(fp, self._shadow_v, value_c)
+
+    def _fp_decode_attn(self, q, key_c, value_c, mask, k_fp, v_fp, cache_position):
+        """Decode attention (GQA, CUDA-graph safe): quantized cache positions that are FP16 are
+        masked out and replaced by the sink buffer and the recent-block ring buffer."""
+        N, R = self.kv_sink, self.kv_window
+        t = cache_position[-1:]
+        scale = 1.0 / math.sqrt(q.shape[-1])
+        L = key_c.shape[2]
+        sc = torch.matmul(q, key_c.transpose(2, 3)) * scale
+        if mask is not None:
+            sc = sc + mask
+        sc = sc.float().masked_fill(self._fp_positions(L, t), float("-inf"))
+        parts, vals = [sc], [value_c]
+        if N:
+            parts.append((torch.matmul(q, self._sink_k.transpose(2, 3)) * scale).float())
+            vals.append(self._sink_v)
+        if R:
+            W = R - N
+            slot = (t - N) % W
+            self._ring_k.index_copy_(2, slot, k_fp)
+            self._ring_v.index_copy_(2, slot, v_fp)
+            sr = (torch.matmul(q, self._ring_k.transpose(2, 3)) * scale).float()
+            sr = sr.masked_fill(torch.arange(W, device=t.device) > slot, float("-inf"))
+            parts.append(sr); vals.append(self._ring_v)
+        probs = torch.softmax(torch.cat(parts, dim=-1), dim=-1).to(value_c.dtype)
+        out, o = 0, 0
+        for v in vals:
+            n = v.shape[2]
+            out = out + torch.matmul(probs[..., o:o + n], v)
+            o += n
+        return out
+
     def _fast_forward(self, hidden_states, attention_mask, past_key_value,
                       output_attentions, cache_position, position_embeddings):
         bsz, q_len, _ = hidden_states.size()
@@ -228,47 +324,53 @@ class QuantQwenAttention(nn.Module):
         value_states = self.v_proj(hidden_states)
         cos, sin = position_embeddings
 
-        # channel-wise centre (computed at prefill, reused while decoding)
-        if q_len > 1:
-            if self.key_center == "mean":
-                km = key_states.mean(dim=-2)
-            else:
-                km = (torch.amax(key_states, dim=-2) + torch.amin(key_states, dim=-2)) / 2
-            # keep a stable buffer so a captured CUDA graph (decode) sees each new prompt's centre
-            if torch.is_tensor(self.key_mean) and self.key_mean.shape == km.shape \
-                    and self.key_mean.device == km.device and self.key_mean.dtype == km.dtype:
-                self.key_mean.copy_(km)
-            else:
-                self.key_mean = km
-        key_mean = self.key_mean.unsqueeze(1)
-
-        self.__class__.get_sample_num()
-
-        # transform -> fake-quant -> inverse transform, new tokens only
-        if self.exact_transform:
-            # same op sequence / dtype as the reference (bit-compatible)
-            kq, vq = self.duquant_k_quantizer, self.duquant_v_quantizer
-            k = kq.init_duquant_reorder(key_states - key_mean, is_eval=True, init_rotation=False)
-            v = vq.init_duquant_reorder(value_states, is_eval=True, init_rotation=False)
+        k_fp, v_fp = key_states, value_states   # unquantized (pre-RoPE) K/V of the new tokens
+        if self.kv_bypass:
+            # FP16 baseline: K/V go to the cache unquantized
+            k, v = key_states, value_states
         else:
-            k = self._apply_mat(key_states - key_mean, Tk)
-            v = self._apply_mat(value_states, Tv)
-        k = self._quant_kv(self.qkt_matmul, k.reshape(bsz, kvh, q_len, hd)).reshape(bsz, q_len, -1)
-        v = self._quant_kv(self.pv_matmul, v.reshape(bsz, kvh, q_len, hd)).reshape(bsz, q_len, -1)
-        if self.exact_transform:
-            k = kq.init_duquant_reorder(k.reshape(bsz * q_len, -1), is_eval=True, init_rotation=True)
-            v = vq.init_duquant_reorder(v.reshape(bsz * q_len, -1), is_eval=True, init_rotation=True)
-            k = k.reshape(bsz, q_len, -1) + key_mean
-            v = v.reshape(bsz, q_len, -1)
-        else:
-            k = self._apply_mat(k, Tk_inv) + key_mean
-            v = self._apply_mat(v, Tv_inv)
+            # channel-wise centre (computed at prefill, reused while decoding)
+            if q_len > 1:
+                if self.key_center == "mean":
+                    km = key_states.mean(dim=-2)
+                else:
+                    km = (torch.amax(key_states, dim=-2) + torch.amin(key_states, dim=-2)) / 2
+                # keep a stable buffer so a captured CUDA graph (decode) sees each new prompt's centre
+                if torch.is_tensor(self.key_mean) and self.key_mean.shape == km.shape \
+                        and self.key_mean.device == km.device and self.key_mean.dtype == km.dtype:
+                    self.key_mean.copy_(km)
+                else:
+                    self.key_mean = km
+            key_mean = self.key_mean.unsqueeze(1)
+
+            self.__class__.get_sample_num()
+
+            # transform -> fake-quant -> inverse transform, new tokens only
+            if self.exact_transform:
+                # same op sequence / dtype as the reference (bit-compatible)
+                kq, vq = self.duquant_k_quantizer, self.duquant_v_quantizer
+                k = kq.init_duquant_reorder(key_states - key_mean, is_eval=True, init_rotation=False)
+                v = vq.init_duquant_reorder(value_states, is_eval=True, init_rotation=False)
+            else:
+                k = self._apply_mat(key_states - key_mean, Tk)
+                v = self._apply_mat(value_states, Tv)
+            k = self._quant_kv(self.qkt_matmul, k.reshape(bsz, kvh, q_len, hd)).reshape(bsz, q_len, -1)
+            v = self._quant_kv(self.pv_matmul, v.reshape(bsz, kvh, q_len, hd)).reshape(bsz, q_len, -1)
+            if self.exact_transform:
+                k = kq.init_duquant_reorder(k.reshape(bsz * q_len, -1), is_eval=True, init_rotation=True)
+                v = vq.init_duquant_reorder(v.reshape(bsz * q_len, -1), is_eval=True, init_rotation=True)
+                k = k.reshape(bsz, q_len, -1) + key_mean
+                v = v.reshape(bsz, q_len, -1)
+            else:
+                k = self._apply_mat(k, Tk_inv) + key_mean
+                v = self._apply_mat(v, Tv_inv)
 
         query_states = query_states.view(bsz, q_len, self.num_heads, hd).transpose(1, 2)
         key_states = k.view(bsz, q_len, kvh, hd).transpose(1, 2)
         value_states = v.view(bsz, q_len, kvh, hd).transpose(1, 2)
 
         cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
+        fp_tokens = False
         if self.fix_decode_rope:
             # standard: rotate new tokens with their own positions, cache post-RoPE K
             query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
@@ -277,6 +379,15 @@ class QuantQwenAttention(nn.Module):
                 if self.kv_limit is not None:
                     key_states = key_states[:, :, :self.kv_limit]
                     value_states = value_states[:, :, :self.kv_limit]
+            fp_tokens = (self.kv_window or self.kv_sink) and not self.kv_bypass and past_key_value is not None
+            if fp_tokens:
+                k_fp = k_fp.view(bsz, q_len, kvh, hd).transpose(1, 2)
+                v_fp = v_fp.view(bsz, q_len, kvh, hd).transpose(1, 2)
+                _, k_fp = apply_rotary_pos_emb(k_fp, k_fp, cos, sin)
+                if q_len > 1:
+                    # prefill (from position 0): attention on the unquantized K/V, remember the FP16 tokens
+                    self._fp_prefill(k_fp, v_fp)
+                    key_states, value_states = k_fp, v_fp
         else:
             # reference behaviour: cache pre-RoPE K and rotate the whole cache with
             # the cos/sin of the *current* positions (see notes in the PR/README)
@@ -299,7 +410,9 @@ class QuantQwenAttention(nn.Module):
             if mask is not None and mask.dtype != query_states.dtype:
                 mask = mask.to(query_states.dtype)
             q = query_states.reshape(bsz, kvh, n_rep, hd)
-            if self.gqa_decode == "matmul":
+            if fp_tokens:
+                attn_output = self._fp_decode_attn(q, key_states, value_states, mask, k_fp, v_fp, cache_position)
+            elif self.gqa_decode == "matmul":
                 # batched GEMMs parallelise over the kv length (SDPA's kernel only gets bsz*kvh blocks)
                 scores = torch.matmul(q, key_states.transpose(2, 3)) * (1.0 / math.sqrt(hd))
                 if mask is not None:
@@ -312,6 +425,9 @@ class QuantQwenAttention(nn.Module):
             attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, self.hidden_size)
             return self.o_proj(attn_output), None, past_key_value
 
+        if fp_tokens and q_len == 1:
+            # reference decode: FP16 positions taken from an unquantized shadow copy of the K/V
+            key_states, value_states = self._fp_reference(key_states, value_states, k_fp, v_fp, cache_position)
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
         if self.fast_sdpa and not output_attentions:

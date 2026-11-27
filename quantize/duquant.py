@@ -63,7 +63,9 @@ def duquant(
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
         model.model.norm = model.model.norm.to(dev)
-        DecoderLayer = QuantLlamaDecoderLayer
+        # The SmoothKV K/V-cache layer is architecture-generic (Q/K norms are optional), so
+        # Llama-architecture models (e.g. DeepSeek-R1-Distill-Llama-8B) use it too.
+        DecoderLayer = QuantQwenDecoderLayer
         pairs = {
             "q_proj": "qkv",
             "o_proj": "out",
