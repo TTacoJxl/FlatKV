@@ -37,6 +37,7 @@ class UniformAffineQuantizer(nn.Module):
         rotate=True,
         max_rotation_step=1024,
         permutation_times=1,
+        calib_topk=2,
     ):
         """
         support cluster quantize
@@ -94,6 +95,7 @@ class UniformAffineQuantizer(nn.Module):
         self.act_group_size = act_group_size
         self.lac = lac
         self.swc = swc
+        self.calib_topk = calib_topk
 
         self.init_duquant_params = torch.tensor(1)
 
@@ -513,9 +515,9 @@ class UniformAffineQuantizer(nn.Module):
             return x.mul_(2**self.n_bits - 1).round_().div_(2**self.n_bits - 1)
 
         if self.dynamic_method == "per_token" or self.dynamic_method == "per_channel":
-            group_size = 32
-            num_heads = 8
-            x = x.reshape(1, num_heads, -1, group_size)
+            # group_size = 32
+            # num_heads = 8
+            # x = x.reshape(1, num_heads, -1, group_size)
 
             # if self.lac == 0.91:
             #     x_mean = x.mean(dim=-1, keepdim=True)
@@ -533,7 +535,7 @@ class UniformAffineQuantizer(nn.Module):
 
         # if self.lac == 0.91:
         #     x_dequant = torch.where(condition, -x_dequant, x_dequant)
-        x_dequant = x_dequant.reshape(1, num_heads, -1, 128)
+        # x_dequant = x_dequant.reshape(1, num_heads, -1, 128)
         # # print(x_dequant)
         return x_dequant
     
@@ -620,17 +622,16 @@ class UniformAffineQuantizer(nn.Module):
             sorted_rows, sorted_indices = torch.sort(x_clone, dim=-1, descending=True)
 
             if self.lac == 0.9:
-                k = 2     # 9,8:8.685  K-2 V-2   1,1:6.238  K-4 V-4    3,2:6.49  K-3 V-3     0.62     6,6:8.320  K-2 V-2    0.61
-                kmin = 2
+                k = self.calib_topk     # 9,8:8.685  K-2 V-2   1,1:6.238  K-4 V-4    3,2:6.49  K-3 V-3     0.62     6,6:8.320  K-2 V-2    0.61
+                kmin = self.calib_topk
                 alpha = 1
             else:
-                k = 2
-                kmin = 2
+                k = self.calib_topk
+                kmin = self.calib_topk
                 alpha = 1
 
-            group_size = 32
-            xmax = alpha*sorted_rows[:, :, :, k-1].unsqueeze(3)
-            xmin = alpha*sorted_rows[:, :, :, group_size-kmin].unsqueeze(3)
+            xmax = alpha * sorted_rows[..., k - 1].unsqueeze(-1)
+            xmin = alpha * sorted_rows[..., -kmin].unsqueeze(-1)
 
         if self.symmetric:
             abs_max = torch.max(xmax.abs(), xmin.abs())
@@ -695,6 +696,7 @@ class UniformAffineQuantizer_q(nn.Module):
         rotate=True,
         max_rotation_step=1024,
         permutation_times=1,
+        calib_topk=2,
     ):
         """
         support cluster quantize

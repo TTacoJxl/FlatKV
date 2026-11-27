@@ -9,7 +9,7 @@ from collections import OrderedDict
 import math
 
 
-from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb,Qwen3RMSNorm,repeat_kv
+from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb,Qwen3RMSNorm,repeat_kv,rotate_half
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from transformers.activations import ACT2FN
 import pdb
@@ -120,8 +120,15 @@ class QuantQwenAttention(nn.Module):
         self.is_eval1 = torch.tensor(0)
         self.is_eval2 = torch.tensor(0)
         self.key_mean = torch.tensor(0)
-        self.q_norm = DuQwenRMSNorm(org_module.q_norm,eps=org_module.q_norm.variance_epsilon)
-        self.k_norm = DuQwenRMSNorm(org_module.k_norm,eps=org_module.k_norm.variance_epsilon)
+        self._km_used_idx = []
+        self.q_norm = (
+            DuQwenRMSNorm(org_module.q_norm, eps=org_module.q_norm.variance_epsilon)
+            if hasattr(org_module, "q_norm") else None
+        )
+        self.k_norm = (
+            DuQwenRMSNorm(org_module.k_norm, eps=org_module.k_norm.variance_epsilon)
+            if hasattr(org_module, "k_norm") else None
+        )
 
     def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
         return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
@@ -138,12 +145,18 @@ class QuantQwenAttention(nn.Module):
         bsz, q_len, _ = hidden_states.size()
         shape = hidden_states.shape
 
-        query_states = self.q_norm(self.q_proj(hidden_states).view(bsz, q_len, self.num_heads, self.head_dim)).view(shape)
-        # query_states = self.q_proj(hidden_states)
+        query_states = self.q_proj(hidden_states).view(
+            bsz, q_len, self.num_heads, self.head_dim)
+        if self.q_norm is not None:
+            query_states = self.q_norm(query_states)
+        query_states = query_states.view(shape)
         if not self.init_duquant_params:
             self.k_proj.copy_quantizers_duquant_params(self.q_proj)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(bsz, q_len, self.num_key_value_heads, self.head_dim)).view(bsz, q_len, -1)
-        # key_states = self.k_proj(hidden_states)
+        key_states = self.k_proj(hidden_states).view(
+            bsz, q_len, self.num_key_value_heads, self.head_dim)
+        if self.k_norm is not None:
+            key_states = self.k_norm(key_states)
+        key_states = key_states.view(bsz, q_len, -1)
         if not self.init_duquant_params:
             self.v_proj.copy_quantizers_duquant_params(self.q_proj)
         value_states = self.v_proj(hidden_states)
@@ -156,15 +169,40 @@ class QuantQwenAttention(nn.Module):
 
         cos, sin = position_embeddings
 
-        # Duquant rotation for K
-        if key_states.shape[1] > 1:
-        #     self.key_mean = key_states.clone().mean(dim=-2)
-            key_max = torch.amax(key_states.clone(), dim=-2)
-            key_min = torch.amin(key_states.clone(), dim=-2)
-            self.key_mean = (key_max + key_min) / 2
-            key_states = key_states - self.key_mean.unsqueeze(1)
-        else:
-            key_states = key_states - self.key_mean.unsqueeze(1)
+        # Keep the pre-KV-quantization tensors for attention.  As in the
+        # Llama implementation, only the cache should contain the 2-bit K/V;
+        # using quantized K/V for the whole prefill compounds the error at
+        # every layer and severely hurts long-context generation.
+        key_states_ori = key_states.clone()
+        value_states_ori = value_states.clone()
+
+        # Match the Llama key-centering policy: preserve the first two layers
+        # and the first four real tokens (attention sinks).  Padding positions
+        # must not contribute to the per-sample mean.
+        if self.layer_idx != 0 and self.layer_idx != 1:
+            if key_states.shape[1] > 1:
+                if attention_mask is not None:
+                    neg_inf_half = torch.finfo(attention_mask.dtype).min / 2
+                    valid_pos = attention_mask[:, 0, -1, :key_states.shape[1]] > neg_inf_half
+                else:
+                    valid_pos = torch.ones(
+                        (bsz, key_states.shape[1]),
+                        dtype=torch.bool,
+                        device=key_states.device,
+                    )
+
+                key_mean = key_states.new_zeros((bsz, key_states.shape[-1]))
+                self._km_used_idx = []
+                for b in range(bsz):
+                    real_idx = torch.nonzero(valid_pos[b], as_tuple=False).squeeze(-1)
+                    used_idx = real_idx[4:] if real_idx.numel() > 4 else real_idx
+                    self._km_used_idx.append(used_idx)
+                    if used_idx.numel() > 0:
+                        key_mean[b] = key_states[b, used_idx, :].mean(dim=0)
+                        key_states[b, used_idx, :] -= key_mean[b]
+                self.key_mean = key_mean
+            else:
+                key_states = key_states - self.key_mean.unsqueeze(1)
 
         key_states = self.duquant_k_quantizer(key_states, is_eval=self.is_eval1, init_rotation=False)
         
@@ -192,56 +230,97 @@ class QuantQwenAttention(nn.Module):
         value_states = self.pv_matmul.quant_x2(value_states)
         value_states = value_states.view(value_states_shape)
 
-        if past_key_value is not None:
-            cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
         # Inverse Duquant rotation for K
         key_states = self.duquant_k_quantizer(key_states, is_eval=self.is_eval1, init_rotation=True)
         value_states = self.duquant_v_quantizer(value_states, is_eval=self.is_eval2, init_rotation=True)
 
 
-        key_states = key_states.view(bsz, -1, self.num_key_value_heads * self.head_dim)
-        if key_states.shape[-2] > 1:
-            key_states = key_states + self.key_mean.unsqueeze(1)
-        else:      
-            key_states = key_states + self.key_mean.unsqueeze(1)
+        if self.layer_idx != 0 and self.layer_idx != 1:
+            key_states = key_states.view(bsz, -1, self.num_key_value_heads * self.head_dim)
+            if key_states.shape[-2] > 1:
+                for b in range(bsz):
+                    used_idx = self._km_used_idx[b]
+                    if used_idx.numel() > 0:
+                        key_states[b, used_idx, :] += self.key_mean[b]
+            else:
+                key_states = key_states + self.key_mean.unsqueeze(1)
 
         query_states = query_states.view(bsz, -1, self.num_heads, self.head_dim).transpose(1, 2)
         key_states = key_states.view(bsz, -1, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        key_states_ori = key_states_ori.view(bsz, -1, self.num_key_value_heads, self.head_dim).transpose(1, 2)
         value_states = value_states.view(bsz, -1, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        value_states_ori = value_states_ori.view(bsz, -1, self.num_key_value_heads, self.head_dim).transpose(1, 2)
 
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        cos_expanded = cos.unsqueeze(1)
+        sin_expanded = sin.unsqueeze(1)
+        key_states_ori = (
+            key_states_ori * cos_expanded
+            + rotate_half(key_states_ori) * sin_expanded
+        )
+
+        # Qwen3 caches RoPE-applied keys in [batch, heads, sequence, head_dim]
+        # layout.  Updating the cache before this point stores flattened,
+        # pre-RoPE keys; on decode it then applies the current token's rotary
+        # angle to every cached token, corrupting attention after prefill.
+        if past_key_value is not None:
+            cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
+            key_states, value_states = past_key_value.update(
+                key_states, value_states, self.layer_idx, cache_kwargs
+            )
+
+        if key_states_ori.shape[2] == 1:
+            # Keep the current decode token unquantized, matching the residual
+            # path used by the Llama implementation.
+            key_states[:, :, -1, :] = key_states_ori.squeeze(2)
+            value_states[:, :, -1, :] = value_states_ori.squeeze(2)
+        else:
+            # Prefill attention is computed with the original K/V while the
+            # cache object updated above retains the 2-bit K/V.
+            key_states = key_states_ori
+            value_states = value_states_ori
 
 
         # repeat k/v heads if n_kv_heads < n_heads
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
         
-        attn_weights = self.qkt_matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
-
-
-        if attn_weights.size() != (bsz, self.num_heads, q_len, kv_seq_len):
-            raise ValueError(
-                f"Attention weights should be of size {(bsz, self.num_heads, q_len, kv_seq_len)}, but is"
-                f" {attn_weights.size()}"
+        # Avoid materializing the quadratic attention matrix for long-prompt
+        # prefill. Decode remains on the explicit matmul path below.
+        if q_len > 1 and kv_seq_len == q_len:
+            if attention_mask is not None:
+                attention_mask = attention_mask[:, :, :, :key_states.shape[-2]]
+            attn_output = F.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                is_causal=attention_mask is None,
             )
+            attn_weights = None
+        else:
+            attn_weights = self.qkt_matmul(query_states, key_states.transpose(2, 3)) / math.sqrt(self.head_dim)
 
-        if attention_mask is not None:
-            attention_mask = attention_mask[:, :, :, : key_states.shape[-2]]
-            if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
+            if attn_weights.size() != (bsz, self.num_heads, q_len, kv_seq_len):
                 raise ValueError(
-                    f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
+                    f"Attention weights should be of size {(bsz, self.num_heads, q_len, kv_seq_len)}, but is"
+                    f" {attn_weights.size()}"
                 )
 
-            attn_weights = attn_weights + attention_mask
-            attn_weights = torch.max(attn_weights, torch.tensor(torch.finfo(attn_weights.dtype).min))
+            if attention_mask is not None:
+                attention_mask = attention_mask[:, :, :, :key_states.shape[-2]]
+                if attention_mask.size() != (bsz, 1, q_len, kv_seq_len):
+                    raise ValueError(
+                        f"Attention mask should be of size {(bsz, 1, q_len, kv_seq_len)}, but is {attention_mask.size()}"
+                    )
 
-        # upcast attention to fp32
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        # attn_weights = self.pv_matmul.quant_x1(attn_weights)
-        # value_states = self.pv_matmul.quant_x2(value_states)
-        attn_output = self.pv_matmul(attn_weights, value_states)
+                attn_weights = attn_weights + attention_mask
+                attn_weights = torch.max(attn_weights, torch.tensor(torch.finfo(attn_weights.dtype).min))
+
+            # upcast attention to fp32
+            attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+            attn_output = self.pv_matmul(attn_weights, value_states)
 
         if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
             raise ValueError(
@@ -328,6 +407,7 @@ class QuantQwenDecoderLayer(nn.Module):
             attention_mask=attention_mask,
             past_key_value=past_key_value,
             output_attentions=output_attentions,
+            cache_position=cache_position,
             position_embeddings=position_embeddings,
         )
         hidden_states = residual + hidden_states

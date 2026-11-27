@@ -54,11 +54,12 @@ def duquant(
     # move embedding layer and first layer to target device
     model = lm.model
     dev = lm.device
+    model_type = getattr(model.config, "model_type", "").lower()
     use_cache = model.config.use_cache
     model.config.use_cache = False
     is_llama = False
 
-    if "llama" in args.net.lower() or "vicuna" in args.net.lower():
+    if model_type == "llama" or "llama" in args.net.lower() or "vicuna" in args.net.lower():
         is_llama = True
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
@@ -71,7 +72,7 @@ def duquant(
             "down_proj": "down",
         }
         layer_name_prefix = "model.layers"
-    elif "mistral" in args.net.lower():
+    elif model_type == "mistral" or "mistral" in args.net.lower():
         is_llama = True
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
@@ -84,7 +85,7 @@ def duquant(
             "down_proj": "down",
         }
         layer_name_prefix = "model.layers"
-    elif "qwen" in args.net.lower():
+    elif model_type in {"qwen2", "qwen3"} or "qwen" in args.net.lower():
         is_llama = True
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
@@ -147,7 +148,7 @@ def duquant(
     # move embedding layer and first layer to cpu
     layers[0] = layers[0].module
     layers[0] = layers[0].cpu()
-    if "llama" in args.net.lower() or "vicuna" in args.net.lower(
+    if model_type in {"llama", "mistral", "qwen2", "qwen3"} or "llama" in args.net.lower() or "vicuna" in args.net.lower(
     ) or "mistral" in args.net.lower() or "qwen" in args.net.lower():
         model.model.embed_tokens = model.model.embed_tokens.cpu()
         model.model.norm = model.model.norm.cpu()
@@ -206,7 +207,7 @@ def duquant(
         logger.info(f"=== Start quantize layer {i} ===")
         layer = layers[i]
 
-        if "llama" in args.net.lower() or "vicuna" in args.net.lower():
+        if model_type == "llama" or "llama" in args.net.lower() or "vicuna" in args.net.lower():
             qlayer = DecoderLayer(lm.model.config, layer, args, i)
         else:
             qlayer = DecoderLayer(lm.model.config, layer, args, i)

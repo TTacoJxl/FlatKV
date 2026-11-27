@@ -37,6 +37,7 @@ class UniformAffineQuantizer_duquant_k(nn.Module):
         rotate=True,
         max_rotation_step=1024,
         permutation_times=1,
+        calib_topk=2,
     ):
         """
         support cluster quantize
@@ -803,6 +804,7 @@ class UniformAffineQuantizer_duquant_v(nn.Module):
         rotate=True,
         max_rotation_step=1024,
         permutation_times=1,
+        calib_topk=2,
     ):
         """
         support cluster quantize

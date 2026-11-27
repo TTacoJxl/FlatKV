@@ -125,11 +125,19 @@ def build_chat(prompt, model_name, dataset, tokenizer=None):
       (自问自答、无限重复)，导致 zero-shot QA 任务得分严重偏低；
     - few-shot / 代码补全任务即使是 instruct 模型也不套模板。
     """
+    name = model_name.lower()
     if dataset in _NO_CHAT_TEMPLATE_DATASETS:
         return prompt
+    if "qwen3" in name:
+        messages = [{"role": "user", "content": prompt}]
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
     if not is_instruct_model(tokenizer, model_name):
         return prompt
-    name = model_name.lower()
     if "llama-3" in name or "llama3" in name or "llama-3.1" in name:
         return (
             "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
@@ -256,6 +264,50 @@ def evaluate(lm, args, logger):
     else:
         lm.model = lm.model.to(lm.device)
 
+    if args.math_dataset:
+        # Generation consumes only the final prompt-position logits.  Avoid a
+        # prompt_length x vocab_size allocation on long math contexts.
+        def _last_position_logits(_module, inputs):
+            return (inputs[0][:, -1:, :], *inputs[1:])
+        lm.model.lm_head.register_forward_pre_hook(_last_position_logits)
+        model_name = args.model.rstrip('/').split('/')[-1]
+        save_path = args.math_output or os.path.join(
+            "math_evaluation",
+            f"{model_name}_{args.math_dataset}{args.pred_suffix}.jsonl",
+        )
+        batch_sizes = (
+            [int(x) for x in args.math_benchmark_batch_sizes.split(",")]
+            if args.math_benchmark_batch_sizes else [args.eval_batch_size]
+        )
+        all_stats = []
+        for batch_size in batch_sizes:
+            run_save_path = save_path
+            if len(batch_sizes) > 1:
+                stem, suffix = os.path.splitext(save_path)
+                run_save_path = f"{stem}_bs{batch_size}{suffix}"
+            stats = run_math(
+                lm.model,
+                lm.tokenizer,
+                dataset=args.math_dataset,
+                datasets_root=args.math_datasets_root,
+                save_path=run_save_path,
+                device=lm.device,
+                batch_size=batch_size,
+                limit=args.math_limit,
+                start=args.math_start,
+                end=args.math_end,
+                repeats=args.math_repeats,
+                repeat_offset=args.math_repeat_offset,
+                max_new_tokens=args.math_max_new_tokens,
+                seed=args.seed,
+                thinking=args.math_thinking,
+            )
+            stats["batch_size"] = batch_size
+            all_stats.append(stats)
+        stats = all_stats[0] if len(all_stats) == 1 else all_stats
+        logger.info(stats)
+        return stats
+
     if args.eval_mtbench:
         # eval quantized model on MMLU
         from mtbench_generate import run_eval, reorg_answer_file
@@ -380,7 +432,10 @@ def evaluate(lm, args, logger):
     max_length = model2maxlen[model_name]
     import datetime
     time = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    pred_dir_tag = f"{model_name}_{max_length}_bs{args.eval_batch_size}_{time}"
+    pred_dir_tag = (
+        f"{model_name}_{max_length}_bs{args.eval_batch_size}_{time}"
+        f"{args.pred_suffix}"
+    )
 
     # all_tasks = args.long_bench_tasks.split(",")
     # datasets = ["qasper", "multifieldqa_en", "multifieldqa_zh", "hotpotqa", "2wikimqa", "musique", \
@@ -396,6 +451,8 @@ def evaluate(lm, args, logger):
                             f"{dataset}",
                             split='test',
                             trust_remote_code=True)
+        if args.eval_limit > 0:
+            data = data.select(range(min(args.eval_limit, len(data))))
         if not os.path.exists(f"pred/{pred_dir_tag}"):
             os.makedirs(f"pred/{pred_dir_tag}")
         out_path = f"pred/{pred_dir_tag}/{dataset}.jsonl"
@@ -531,6 +588,24 @@ def main():
                         type=str,
                         default="",
                         help="comma-separated longbench datasets to run (empty = default full list). e.g. triviaqa")
+    parser.add_argument("--eval_limit",
+                        type=int,
+                        default=0,
+                        help="maximum LongBench examples per dataset (0 = all).")
+    parser.add_argument("--math_dataset", default="",
+                        choices=["", "gsm8k", "math", "aime24", "aime25"])
+    parser.add_argument("--math_datasets_root", default="./datasets")
+    parser.add_argument("--math_output", default="")
+    parser.add_argument("--math_limit", type=int, default=0)
+    parser.add_argument("--math_start", type=int, default=0)
+    parser.add_argument("--math_end", type=int, default=None)
+    parser.add_argument("--math_repeats", type=int, default=1)
+    parser.add_argument("--math_repeat_offset", type=int, default=0)
+    parser.add_argument("--math_max_new_tokens", type=int, default=None)
+    parser.add_argument("--math_benchmark_batch_sizes", default="",
+                        help="comma-separated batch sizes to benchmark after one model load")
+    parser.add_argument("--math_thinking", action=argparse.BooleanOptionalAction,
+                        default=True)
     parser.add_argument("--seed",
                         type=int,
                         default=2,
@@ -544,6 +619,10 @@ def main():
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--let_alpha", type=float, default=0.8)
     parser.add_argument("--act_group_size", type=int, default=None)
+    parser.add_argument("--calib_topk",
+                        type=int,
+                        default=2,
+                        help="rank used for activation calibration extrema (2 = baseline; use 3 for the g128 ablation)")
     parser.add_argument("--let_lr", type=float, default=5e-3)
     parser.add_argument("--smooth_lr", type=float, default=1e-4)
     parser.add_argument("--lwc_lr", type=float, default=1e-2)
@@ -689,6 +768,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.calib_topk < 1:
+        parser.error("--calib_topk must be at least 1")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -754,6 +835,7 @@ def main():
         "block_size": args.block_size,
         "max_rotation_step": args.max_rotation_step,
         "permutation_times": args.permutation_times,
+        "calib_topk": args.calib_topk,
     }
     args.q_quant_params = {
         "n_bits": args.abits,
